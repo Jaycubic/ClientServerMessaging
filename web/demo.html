@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay demo</title>
+<style>
+/* Three Relay clients side by side plus the server's console: the whole
+   system on one screen for a live demonstration. Same tokens as index.html. */
+:root{--bg:#09090b;--panel:#0f0f12;--raised:#18181b;--line:#27272a;--text:#f4f4f5;--text2:#a1a1aa;--text3:#71717a;--ok:#34d399;
+  --mono:ui-monospace,"JetBrains Mono","SF Mono",Menlo,Consolas,monospace;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  display:grid;grid-template-rows:56px minmax(0,1fr) 168px;-webkit-font-smoothing:antialiased}
+header{display:flex;align-items:center;gap:12px;padding:0 20px;border-bottom:1px solid var(--line)}
+.mark{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff}
+.mark svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+header b{font-weight:600}header span{color:var(--text3)}
+header a{margin-left:auto;color:var(--text2);text-decoration:none;font-size:13px}header a:hover{color:var(--text)}
+#grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--line)}
+.col{display:flex;flex-direction:column;background:var(--bg);min-width:0}
+.col h2{display:flex;align-items:center;gap:8px;margin:0;height:36px;padding:0 16px;font-size:12px;font-weight:500;color:var(--text3);
+  text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--line);background:var(--panel)}
+.col h2 i{width:6px;height:6px;border-radius:999px;background:var(--ok)}
+iframe{flex:1;border:0;width:100%;background:var(--bg)}
+footer{border-top:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+footer h2{margin:0;padding:8px 20px;font-size:12px;font-weight:500;color:var(--text3);text-transform:uppercase;letter-spacing:.06em}
+#log{flex:1;overflow:auto;padding:0 20px 12px;font:12px/1.6 var(--mono);color:var(--text2);white-space:pre-wrap}
+@media (max-width:900px){#grid{grid-template-columns:1fr;overflow:auto}.col{min-height:520px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="mark"><svg viewBox="0 0 24 24"><path d="M4 12h5l3-7 3 14 3-7h2"/></svg></div>
+  <b>Relay</b><span>live demo &middot; three clients, one C server</span>
+  <a href="/">Single client &rarr;</a>
+</header>
+<div id="grid"></div>
+<footer><h2 id="loghead">Server console</h2><div id="log"></div></footer>
+<script>
+"use strict";
+(async () => {
+  const c = await (await fetch("/api/config")).json();
+  const pick = c.users.slice(0, 3);
+  for (const u of pick){
+    const col = document.createElement("div"); col.className = "col";
+    const h = document.createElement("h2"); h.append(document.createElement("i"), document.createTextNode(u));
+    const f = document.createElement("iframe"); f.title = "Relay client: " + u;
+    f.src = "/?embed=1&as=" + encodeURIComponent(u);
+    col.append(h, f); document.getElementById("grid").appendChild(col);
+  }
+  const log = document.getElementById("log");
+  if (!c.spawned){
+    log.textContent = "Start the gateway with --spawn to stream the server's console here.";
+    return;
+  }
+  const es = new EventSource("/api/monitor");
+  es.onmessage = e => { log.appendChild(document.createTextNode(JSON.parse(e.data) + "\n"));
+    while (log.childNodes.length > 300) log.firstChild.remove(); log.scrollTop = log.scrollHeight; };
+})();
+</script>
+</body>
+</html>

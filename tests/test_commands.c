@@ -135,6 +135,24 @@ static void test_users_quit_unknown(void)
     logout(&a); logout(&b);
 }
 
+static void test_watch_and_stats(void)
+{
+    fresh();
+    user_t a, b; login(&a, "alice"); login(&b, "bob");
+    cmd_handle(a.s, "WATCH");             CHECK(strcmp(next(&a), "OK|Watching presence") == 0);
+    user_t c; login(&c, "carol");         CHECK(strcmp(next(&a), "PRESENCE|carol|online") == 0);
+    logout(&c);                           CHECK(strcmp(next(&a), "PRESENCE|carol|offline") == 0);
+
+    cmd_handle(b.s, "SEND|alice|hi");     next(&b);
+    CHECK(strcmp(next(&a), "MSG|bob|hi") == 0);
+    cmd_handle(b.s, "STATS");
+    const char *l = next(&b);
+    CHECK(strncmp(l, "STATS|uptime=", 13) == 0);
+    CHECK(strstr(l, ";online=2;") != NULL);
+    CHECK(strstr(l, ";live=") != NULL && strstr(l, ";stored=") != NULL);
+    logout(&a); logout(&b);
+}
+
 int main(void)
 {
     log_set_quiet(1);
@@ -144,5 +162,6 @@ int main(void)
     RUN(test_offline_message_is_stored);
     RUN(test_getmessages_and_delete);
     RUN(test_users_quit_unknown);
+    RUN(test_watch_and_stats);
     TEST_DONE("test_commands");
 }

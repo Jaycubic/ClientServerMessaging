@@ -1,13 +1,27 @@
-/* session.h - table of client connections and logged-in users.
+/* session.h - table of client connections, logged-in users and their outboxes.
  *
  * Every accepted connection owns one slot from accept() until session_close().
  * A slot is CONNECTED until the client logs in, then LOGGED_IN (appears in the
- * online-user list). All table state is protected by one mutex; each session
- * additionally has a write lock so two threads never interleave bytes of two
- * lines on the same socket.
+ * online-user list), then CLOSING while its writer thread drains, then FREE.
+ *
+ * Two threads serve each connection:
+ *
+ *     reader thread (client_handler.c)        writer thread (this file)
+ *     lr_read -> login / cmd_handle            waits on the outbox, write()s
+ *               \                              /
+ *                +--> session_send() --> [ bounded outbox: OUTBOX_CAP lines ]
+ *
+ * Anyone (its own reader, another user's reader, the main thread during
+ * shutdown) may enqueue a line; only the session's writer touches the socket.
+ * Enqueueing is O(1), so a sender never waits for a slow recipient's network
+ * while holding a global lock. The outbox is the classic bounded buffer:
+ * one mutex + two condition variables (not_empty for the consumer, not_full
+ * for producers). A producer that finds the outbox full waits at most
+ * OUTBOX_WAIT_MS; if the recipient is still that far behind it is
+ * disconnected ("slow consumer") instead of stalling everyone else.
  *
  * Lock order (always acquire in this order):
- *     delivery lock  ->  table lock  ->  per-session write lock
+ *     delivery lock  ->  table lock  ->  per-session outbox lock
  */
 #ifndef SESSION_H
 #define SESSION_H
@@ -16,33 +30,54 @@
 #include <stddef.h>
 #include "protocol.h"
 
-typedef enum { SLOT_FREE = 0, SLOT_CONNECTED, SLOT_LOGGED_IN } slot_state_t;
+#define OUTBOX_CAP      256    /* queued lines per connection             */
+#define OUTBOX_WAIT_MS  2000   /* producer patience when an outbox is full */
+
+typedef enum { SLOT_FREE = 0, SLOT_CONNECTED, SLOT_LOGGED_IN, SLOT_CLOSING } slot_state_t;
+
+typedef struct {
+    char           *line[OUTBOX_CAP];  /* ring buffer of malloc'd lines   */
+    int             head, len;
+    int             closing;           /* no more input; drain then stop  */
+    int             dead;              /* write failed: drop everything   */
+    pthread_mutex_t lock;
+    pthread_cond_t  not_empty;         /* signalled to the writer         */
+    pthread_cond_t  not_full;          /* signalled to waiting producers  */
+} outbox_t;
 
 typedef struct session {
     slot_state_t    state;
     int             fd;
+    int             watch;             /* receives PRESENCE pushes        */
     char            name[MAX_USERNAME + 1];
     char            addr[64];
-    pthread_mutex_t wlock;
+    pthread_t       writer;
+    outbox_t        out;
 } session_t;
 
 void session_table_init(void);
 
-/* Claim a slot for a freshly accepted connection. NULL if the table is full. */
+/* Claim a slot for a freshly accepted connection and start its writer thread.
+ * NULL if the table is full (or the writer could not be started). */
 session_t *session_open(int fd, const char *addr);
 
-/* Atomically claim `name` for this session. 0 = ok, -1 = already online. */
+/* Atomically claim `name` for this session. 0 = ok, -1 = already online.
+ * Watchers are told PRESENCE|name|online. */
 int session_login(session_t *s, const char *name);
 
-/* Release the slot and close the socket. Safe to call once per session. */
+/* Flush the outbox, stop the writer, close the socket, release the slot.
+ * Watchers are told PRESENCE|name|offline. Call once per session. */
 void session_close(session_t *s);
 
-/* Write one protocol line to this session (serialised by its write lock). */
+/* Queue one protocol line for this session. 0 = queued, -1 = connection gone. */
 int session_send(session_t *s, const char *line);
 
-/* Write a line to the logged-in user `name`. 0 = written, -1 = not online
- * or write failed. */
+/* Queue a line for the logged-in user `name`. 0 = queued, -1 = not online
+ * (or disconnected as a slow consumer). */
 int session_send_user(const char *name, const char *line);
+
+/* Opt this session in/out of PRESENCE|<user>|online|offline pushes. */
+void session_set_watch(session_t *s, int on);
 
 /* Fill `out` with comma-separated online names. Returns number of users. */
 int session_list(char *out, size_t outsz);
@@ -50,13 +85,14 @@ int session_list(char *out, size_t outsz);
 /* True if `name` is logged in. */
 int session_is_online(const char *name);
 
-/* Number of occupied slots (connected or logged in). */
+/* Number of occupied slots (connected, logged in or closing). */
 int session_count(void);
 
-/* Send `line` to every logged-in user. Returns number of recipients. */
+/* Queue `line` for every logged-in user. Returns number of recipients. */
 int session_broadcast(const char *line);
 
-/* shutdown(2) every socket so blocked reader threads wake up and exit. */
+/* Ask every connection to finish: writers flush what is queued (e.g. the
+ * shutdown notice) and then shutdown(2) the socket, waking blocked readers. */
 void session_shutdown_all(void);
 
 /* Block until all slots are free or `seconds` elapse. Returns 1 if empty. */

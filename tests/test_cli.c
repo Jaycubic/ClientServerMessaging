@@ -86,6 +86,8 @@ static void test_other_commands(void)
     CHECK(parse("deletemessages carol", 1) == CLI_SEND && strcmp(R.line, "DELMSGS|carol") == 0);
     CHECK(parse("getuserlist", 1) == CLI_SEND && strcmp(R.line, "USERS") == 0);
     CHECK(parse("GETUSERLIST", 1) == CLI_SEND);
+    CHECK(parse("stats", 1) == CLI_SEND && strcmp(R.line, "STATS") == 0);
+    CHECK(parse("stats", 0) == CLI_ERROR);                         /* needs a connection */
     CHECK(parse("getmessages", 1) == CLI_ERROR);
     CHECK(parse("getmessages a b", 1) == CLI_ERROR);               /* extra arg */
     CHECK(parse("deletemessages", 1) == CLI_ERROR);
@@ -121,6 +123,10 @@ static void test_format(void)
     CHECK(strcmp(out, "Delivered to bob") == 0);
     CHECK(cli_format("SHUTDOWN|Server shutting down...", out, sizeof out) == FMT_SHUTDOWN);
     CHECK(strcmp(out, "Server shutting down...") == 0);
+    cli_format("PRESENCE|bob|online", out, sizeof out);
+    CHECK(strcmp(out, "* bob is now online") == 0);
+    cli_format("STATS|uptime=5;online=2", out, sizeof out);
+    CHECK(strcmp(out, "Server stats: uptime 5, online 2") == 0);
     cli_format("WEIRD|stuff", out, sizeof out);
     CHECK(strcmp(out, "WEIRD|stuff") == 0);
 }

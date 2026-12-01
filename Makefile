@@ -7,7 +7,7 @@ LDFLAGS += -pthread $(SAN)
 BUILD   := build
 # Storage backend: sqlite (default, vendored amalgamation) or file (flat log).
 DB      ?= sqlite
-CORE_SRC := src/net.c src/session.c src/log.c src/users.c src/commands.c \
+CORE_SRC := src/net.c src/session.c src/stats.c src/log.c src/users.c src/commands.c \
             src/client_handler.c
 CORE_OBJ := $(CORE_SRC:src/%.c=$(BUILD)/%.o)
 ifeq ($(DB),sqlite)

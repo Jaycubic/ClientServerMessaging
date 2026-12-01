@@ -149,6 +149,9 @@ void cli_parse(const char *input, int connected, cli_result_t *res)
     } else if (strcasecmp(cmd, "getuserlist") == 0) {
         snprintf(res->line, sizeof res->line, "%s", CMD_USERS);
         res->kind = CLI_SEND;
+    } else if (strcasecmp(cmd, "stats") == 0) {
+        snprintf(res->line, sizeof res->line, "%s", CMD_STATS);
+        res->kind = CLI_SEND;
     } else {
         snprintf(res->error, sizeof res->error,
                  "Unknown command '%.40s'. Type 'help' for the list of commands.", cmd);
@@ -165,6 +168,7 @@ const char *cli_help_text(void)
         "  getmessages <user>                       show history with a user\n"
         "  deletemessages <user>                    delete history with a user\n"
         "  getuserlist                              list users who are online\n"
+        "  stats                                    live server statistics\n"
         "  shutdown                                 disconnect and exit\n"
         "  help                                     show this text";
 }
@@ -236,6 +240,23 @@ cli_fmt_t cli_format(const char *server_line, char *out, size_t outsz)
             }
             out[pos < outsz ? pos : outsz - 1] = '\0';
         }
+    } else if (strcmp(kind, RSP_PRESENCE) == 0) {
+        char *who = field(&rest);
+        snprintf(out, outsz, "* %s is now %s", who ? who : "?", rest ? rest : "?");
+    } else if (strcmp(kind, RSP_STATS) == 0) {
+        /* "a=1;b=2" -> "Server stats: a 1, b 2" */
+        size_t pos = (size_t)snprintf(out, outsz, "Server stats: ");
+        for (const char *c = rest ? rest : ""; *c && pos + 3 < outsz; c++) {
+            if (*c == '=') {
+                out[pos++] = ' ';
+            } else if (*c == ';') {
+                out[pos++] = ',';
+                out[pos++] = ' ';
+            } else {
+                out[pos++] = *c;
+            }
+        }
+        out[pos < outsz ? pos : outsz - 1] = '\0';
     } else if (strcmp(kind, RSP_ERR) == 0) {
         snprintf(out, outsz, "Error: %s", rest ? rest : "");
     } else if (strcmp(kind, RSP_OK) == 0) {

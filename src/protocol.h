@@ -21,6 +21,8 @@
 #define CMD_DELMSGS    "DELMSGS"   /* DELMSGS|<user>              */
 #define CMD_USERS      "USERS"     /* USERS                       */
 #define CMD_QUIT       "QUIT"      /* QUIT                        */
+#define CMD_WATCH      "WATCH"     /* WATCH  (opt in to PRESENCE pushes) */
+#define CMD_STATS      "STATS"     /* STATS                       */
 
 /* Server -> client */
 #define RSP_OK         "OK"        /* OK|<info>                   */
@@ -30,6 +32,8 @@
 #define RSP_HIST       "HIST"      /* HIST|<from>|<to>|<ts>|<text>         */
 #define RSP_USERLIST   "USERLIST"  /* USERLIST|<u1>,<u2>,...               */
 #define RSP_SHUTDOWN   "SHUTDOWN"  /* SHUTDOWN|<text>                      */
+#define RSP_PRESENCE   "PRESENCE"  /* PRESENCE|<user>|online|offline (after WATCH) */
+#define RSP_STATS      "STATS"     /* STATS|uptime=..;online=..;...         */
 
 #define SHUTDOWN_TEXT  "Server shutting down..."
 

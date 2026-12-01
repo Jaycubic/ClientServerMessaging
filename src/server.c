@@ -2,6 +2,10 @@
  *
  * Usage: server [-p port] [-u users_file] [-d data_file]
  *
+ * Threads: this main thread only accepts. Each connection then gets a reader
+ * thread (client_handler.c: login + commands) and a writer thread
+ * (session.c: drains the connection's bounded outbox onto the socket).
+ *
  * Shutdown: SIGINT/SIGTERM (Ctrl+C) or typing "shutdown" on the server console.
  * The signal handler only writes a byte to a self-pipe (async-signal-safe);
  * the main loop poll()s the listening socket and that pipe together.
@@ -23,6 +27,7 @@
 #include "net.h"
 #include "protocol.h"
 #include "session.h"
+#include "stats.h"
 #include "users.h"
 
 #define SEND_TIMEOUT_SECS 3
@@ -60,8 +65,12 @@ static int handle_console(void)
         char list[MAX_LINE];
         int n = session_list(list, sizeof list);
         log_event("%d online: %s", n, list);
+    } else if (strcmp(cmd, "stats") == 0) {
+        char list[MAX_LINE], body[512];
+        stats_format(body, sizeof body, session_list(list, sizeof list));
+        log_event("stats: %s", body);
     } else if (cmd[0] != '\0') {
-        log_event("console commands: users, shutdown");
+        log_event("console commands: users, stats, shutdown");
     }
     return 0;
 }
@@ -96,6 +105,7 @@ int main(int argc, char **argv)
         return 1;
     }
     session_table_init();
+    stats_init();
 
     if (pipe(wake_pipe) != 0) {
         perror("pipe");
@@ -191,7 +201,7 @@ int main(int argc, char **argv)
     close(lfd);                                    /* stop accepting */
     int n = session_broadcast(RSP_SHUTDOWN "|" SHUTDOWN_TEXT);
     log_event("Shutdown notice sent to %d client(s)", n);
-    session_shutdown_all();                        /* wake blocked readers */
+    session_shutdown_all();                        /* flush outboxes, wake readers */
     if (!session_wait_empty(SHUTDOWN_WAIT_SECS))
         log_event("Warning: %d connection(s) did not close in time", session_count());
     db_close();

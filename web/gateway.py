@@ -9,9 +9,17 @@ rules, storage and shutdown - the gateway holds no state of its own.
 
     browser --HTTP/SSE--> gateway.py --TCP, one connection per user--> server
 
+After login the gateway sends WATCH, so the server pushes PRESENCE lines and
+the contact list updates the instant someone logs in or out (no polling).
+Every raw protocol line in both directions is also forwarded to the browser
+as a "wire" event, which the UI shows in its live protocol inspector.
+
 usage: gateway.py [--http-port 8080] [--host 127.0.0.1]
                   [--server-host 127.0.0.1] [--server-port 5555]
                   [--spawn]   # also start ../build/server and show its log
+
+    open http://127.0.0.1:8080        one user per tab
+    open http://127.0.0.1:8080/demo   three users side by side (for a live demo)
 """
 import argparse
 import collections
@@ -95,12 +103,14 @@ class Session:
         with self.wlock:
             self.pending.append(kind)
             self.sock.sendall(line.encode("utf-8") + b"\n")
+        self.emit(type="wire", dir="out", line=line)
 
     def reader(self):
         """Translate protocol lines into UI events (runs in its own thread)."""
         try:
             for raw in self.rfile:
                 line = raw.rstrip("\r\n")
+                self.emit(type="wire", dir="in", line=line)
                 kind, _, rest = line.partition("|")
                 if kind == "MSG":
                     sender, _, text = rest.partition("|")
@@ -113,14 +123,27 @@ class Session:
                     self.emit(type="unread", **{"from": f, "ts": int(ts or 0), "text": text})
                 elif kind == "SHUTDOWN":
                     self.emit(type="shutdown", text=rest)
+                elif kind == "PRESENCE":           # unsolicited: no pending reply
+                    who, _, state = rest.partition("|")
+                    self.emit(type="presence", user=who, online=(state == "online"))
                 elif kind == "USERLIST":
                     self.pending_pop()
                     self.emit(type="users", online=[u for u in rest.split(",") if u])
+                elif kind == "STATS":
+                    self.pending_pop()
+                    stats = {}
+                    for kv in rest.split(";"):
+                        k, _, v = kv.partition("=")
+                        if k:
+                            stats[k] = int(v) if v.lstrip("-").isdigit() else v
+                    self.emit(type="stats", stats=stats)
                 elif kind in ("OK", "ERR"):
                     k = self.pending_pop()
                     if k == "hist" and kind == "OK":
                         self.emit(type="history", messages=self.hist)
                         self.hist = []
+                    elif k == "watch":
+                        pass                       # internal; nothing for the UI
                     else:
                         self.hist = []
                         self.emit(type="ok" if kind == "OK" else "err", cmd=k, text=rest)
@@ -159,8 +182,15 @@ def login(user):
         s.close()
         return None, first.partition("|")[2] or "Login failed"
     sess = Session(user, s, rfile)
+    sess.emit(type="wire", dir="out", line="CONNECT|%s" % user)
+    sess.emit(type="wire", dir="in", line=first)
     sess.emit(type="welcome", text=first.partition("|")[2])
     threading.Thread(target=sess.reader, daemon=True).start()
+    try:
+        sess.send_line("WATCH", "watch")       # live PRESENCE pushes
+        sess.send_line("USERS", "users")       # initial online list
+    except OSError:
+        pass
     with SESS_LOCK:
         SESSIONS[sess.id] = sess
     return sess, None
@@ -168,7 +198,7 @@ def login(user):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "MsgGateway/1.0"
+    server_version = "RelayGateway/2.0"
 
     def log_message(self, *a):
         pass
@@ -204,8 +234,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         qs = parse_qs(u.query)
-        if u.path in ("/", "/index.html"):
-            with open(os.path.join(HERE, "index.html"), "rb") as f:
+        if u.path in ("/", "/index.html", "/demo"):
+            page = "demo.html" if u.path == "/demo" else "index.html"
+            with open(os.path.join(HERE, page), "rb") as f:
                 body = f.read()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -291,6 +322,8 @@ class Handler(BaseHTTPRequestHandler):
                 sess.send_line("DELMSGS|%s" % clean(d.get("with", "")).replace("|", ""), "del")
             elif path == "/api/users":
                 sess.send_line("USERS", "users")
+            elif path == "/api/stats":
+                sess.send_line("STATS", "stats")
             elif path == "/api/logout":
                 try:
                     sess.send_line("QUIT", "quit")

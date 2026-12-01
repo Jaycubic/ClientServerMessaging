@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -230,6 +231,86 @@ static void test_concurrent_writes_not_interleaved(void)
     close(p[1]);
 }
 
+/* WATCH-ers hear about logins and logouts of others, nobody else does. */
+static void test_presence_for_watchers(void)
+{
+    session_table_init();
+    int p1[2], p2[2], p3[2];
+    session_t *w = open_pair(p1);                 /* watcher            */
+    session_t *q = open_pair(p2);                 /* not watching       */
+    session_login(w, "watcher");
+    session_login(q, "quiet");
+    session_set_watch(w, 1);
+
+    session_t *b = open_pair(p3);
+    CHECK(session_login(b, "bob") == 0);
+    session_close(b);
+
+    char got[MAX_LINE + 1];
+    line_reader_t lr;
+    lr_init(&lr, p1[1]);
+    CHECK(lr_read(&lr, got, sizeof got) == LR_LINE && strcmp(got, "PRESENCE|bob|online") == 0);
+    CHECK(lr_read(&lr, got, sizeof got) == LR_LINE && strcmp(got, "PRESENCE|bob|offline") == 0);
+
+    session_send(q, "OK|marker");                 /* the quiet one got nothing else */
+    read_line_from(p2[1], got, sizeof got);
+    CHECK(strcmp(got, "OK|marker") == 0);
+
+    session_close(w); session_close(q);
+    close(p1[1]); close(p2[1]); close(p3[1]);
+}
+
+/* A client that never reads must not stall senders: once its outbox stays
+ * full for OUTBOX_WAIT_MS it is disconnected and further sends fail fast. */
+static void test_slow_consumer_disconnected(void)
+{
+    session_table_init();
+    int p[2];
+    session_t *s = open_pair(p);
+    session_login(s, "sloth");
+    int buf = 4096;                               /* shrink the socket buffers */
+    setsockopt(p[0], SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+    setsockopt(p[1], SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
+
+    char line[600];
+    memset(line, 'x', sizeof line - 1);
+    line[sizeof line - 1] = '\0';
+    int sent = 0, refused = 0;
+    for (int i = 0; i < 2000 && !refused; i++) {
+        if (session_send_user("sloth", line) == 0) sent++;
+        else refused = 1;
+    }
+    CHECK(refused == 1);                          /* the outbox overflowed ... */
+    CHECK(sent >= OUTBOX_CAP);                    /* ... only after it was full */
+    CHECK(session_send_user("sloth", "MSG|a|b") == -1);  /* and fails fast now */
+
+    session_close(s);
+    CHECK(session_count() == 0);
+    close(p[1]);
+}
+
+/* Lines queued before close are still delivered (QUIT's "OK|Goodbye"). */
+static void test_close_flushes_outbox(void)
+{
+    session_table_init();
+    int p[2];
+    session_t *s = open_pair(p);
+    for (int i = 0; i < 50; i++) {
+        char l[32];
+        snprintf(l, sizeof l, "OK|%d", i);
+        session_send(s, l);
+    }
+    session_close(s);
+    line_reader_t lr;
+    lr_init(&lr, p[1]);
+    char got[MAX_LINE + 1];
+    int n = 0;
+    while (lr_read(&lr, got, sizeof got) == LR_LINE)
+        n++;
+    CHECK(n == 50);
+    close(p[1]);
+}
+
 int main(void)
 {
     log_set_quiet(1);
@@ -240,5 +321,8 @@ int main(void)
     RUN(test_capacity);
     RUN(test_duplicate_login_race);
     RUN(test_concurrent_writes_not_interleaved);
+    RUN(test_presence_for_watchers);
+    RUN(test_slow_consumer_disconnected);
+    RUN(test_close_flushes_outbox);
     TEST_DONE("test_session");
 }

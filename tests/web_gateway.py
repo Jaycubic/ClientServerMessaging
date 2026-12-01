@@ -107,9 +107,38 @@ class GatewayTest(unittest.TestCase):
         self.assertIn("frank", u["online"]); self.assertNotIn("grace", u["online"])
         g = self.login("grace")
         evs = self.events(g, "unread")
-        self.assertIn("(1 unread)", evs[0]["text"])
+        welcome = next(e for e in evs if e["type"] == "welcome")
+        self.assertIn("(1 unread)", welcome["text"])
         self.assertEqual(evs[-1]["text"], "while you were out")
         self.post("/api/logout", {"sid": a}); self.post("/api/logout", {"sid": g})
+
+    def test_presence_push_stats_and_wire_trace(self):
+        a = self.login("ivan")
+        self.events(a, "users")                     # WATCH + initial USERS done
+        j = self.login("judy")
+        p = self.events(a, "presence")[-1]
+        self.assertEqual((p["user"], p["online"]), ("judy", True))
+        self.post("/api/logout", {"sid": j})
+        p = self.events(a, "presence", nth=2)[-1]
+        self.assertEqual((p["user"], p["online"]), ("judy", False))
+
+        self.post("/api/stats", {"sid": a})
+        st = self.events(a, "stats")[-1]["stats"]
+        for k in ("uptime", "online", "peak", "messages", "live", "stored"):
+            self.assertIsInstance(st[k], int, k)
+        self.assertGreaterEqual(st["online"], 1)
+
+        evs = self.events(a, "stats")
+        wire = [(e["dir"], e["line"]) for e in evs if e["type"] == "wire"]
+        self.assertIn(("out", "CONNECT|ivan"), wire)
+        self.assertIn(("out", "WATCH"), wire)
+        self.assertIn(("in", "PRESENCE|judy|online"), wire)
+        self.assertTrue(any(d == "in" and l.startswith("STATS|uptime=") for d, l in wire))
+        self.post("/api/logout", {"sid": a})
+
+    def test_demo_page(self):
+        html = ur.urlopen(self.H + "/demo").read().decode()
+        self.assertIn("embed=1", html)
 
     def test_invalid_recipient_error_and_bad_session(self):
         a = self.login("heidi")
