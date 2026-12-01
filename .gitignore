@@ -4,3 +4,4 @@ messages.db
 *.o
 messages.db*
 *.sqlite*
+relay.log
