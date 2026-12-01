@@ -18,7 +18,9 @@
  * one mutex + two condition variables (not_empty for the consumer, not_full
  * for producers). A producer that finds the outbox full waits at most
  * OUTBOX_WAIT_MS; if the recipient is still that far behind it is
- * disconnected ("slow consumer") instead of stalling everyone else.
+ * disconnected ("slow consumer"). Note the producer may be holding the
+ * delivery and table locks while it waits, so a stalled client can delay
+ * others once, for at most OUTBOX_WAIT_MS, and is then removed.
  *
  * Lock order (always acquire in this order):
  *     delivery lock  ->  table lock  ->  per-session outbox lock

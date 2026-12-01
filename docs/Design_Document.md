@@ -168,7 +168,7 @@ The **reader** (`client_thread`) runs this loop: read one line (`lr_read`), if n
 
 The **writer** (`writer_main` in `session.c`) is the consumer of the connection's outbox: it sleeps on `not_empty`, pops one line, releases the lock, writes the line, and repeats. Every reply, every `MSG` pushed by another user and the shutdown notice reach the socket only through this thread.
 
-**Why a separate writer?** In a design where the sender writes directly to the recipient's socket, `SEND` holds the global `delivery_lock` while blocked in `send()`. One client that stops reading then stalls every sender and every login for up to the send timeout. With the outbox, a sender only enqueues (O(1), memory only). A slow client fills its own outbox; a producer that finds it full waits at most 2 s on `not_full`, and if the client is still 256 lines behind it is disconnected as a *slow consumer*. No one else is ever delayed by it.
+**Why a separate writer?** In a design where the sender writes directly to the recipient's socket, `SEND` holds the global `delivery_lock` while blocked in `send()`. One client that stops reading then stalls every sender and every login for up to the send timeout. With the outbox, a sender only enqueues (O(1), memory only). A slow client fills its own outbox. A producer that finds it full waits on `not_full` for at most 2 s, and if the client is still 256 lines behind it is disconnected as a *slow consumer*. Because that producer is holding `delivery_lock` and `table_lock` while it waits, a stalled client can delay other users **once, for at most 2 s**, and is then removed. In the old design the same client delayed every message by up to 3 s, indefinitely.
 
 **Why threads rather than `fork()` or a single-threaded `select()` loop?**
 
@@ -335,7 +335,7 @@ One mutex protects the single SQLite connection. Every public function holds it 
 
 ### 7.4 Fairness and scalability notes
 
-`table_lock` and `delivery_lock` are held only for memory operations (a scan over 64 slots and an O(1) enqueue), never across network I/O, so contention is negligible. The remaining serialisation point is the single SQLite connection; the next step for thousands of clients would be a connection per thread (SQLite WAL allows concurrent readers) and an event-driven (`epoll`) front end instead of two threads per connection.
+`table_lock` and `delivery_lock` are never held across network I/O: normally only for a scan over 64 slots and an O(1) enqueue. The one bounded exception is a producer finding a recipient's outbox full: it waits at most 2 s under those locks, then disconnects that client. Contention is negligible at this scale. The remaining serialisation point is the single SQLite connection; the next step for thousands of clients would be a connection per thread (SQLite WAL allows concurrent readers) and an event-driven (`epoll`) front end instead of two threads per connection.
 
 ## 8. Operating-system concepts used
 
@@ -410,7 +410,7 @@ make asan      # everything under AddressSanitizer + UBSan
 - A live message written to a socket whose peer died silently (no FIN received yet) is recorded as delivered; a delivery acknowledgement in the protocol would close this gap.
 - Usernames are case-sensitive; user list is loaded once at start-up (no reload on change).
 - No encryption or password authentication (out of scope; the brief specifies a valid-user list only). TLS could wrap the socket layer.
-- A single global `delivery_lock` serialises sends and logins; it is now held only for memory operations and one SQLite insert, but per-recipient locks would increase parallelism further.
+- A single global `delivery_lock` serialises sends and logins; it is now held for memory operations, one SQLite insert and, in the worst case, one 2 s wait on a full outbox. Per-recipient locks, or dropping (rather than waiting for) a full outbox, would remove even that.
 - Two threads per connection is simple and fast at 64 clients; thousands of clients would call for `epoll` and a worker pool.
 
 ## 13. Module ownership (for the presentation)

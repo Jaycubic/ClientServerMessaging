@@ -391,7 +391,8 @@ async function boot(){
   } catch(e){ $("lerr").textContent = "Cannot reach the gateway."; }
   if (qs.get("as")){ $("uname").value = qs.get("as"); doLogin(); }
 }
-async function doLogin(){
+async function doLogin(attempt){
+  attempt = attempt || 0;
   const user = $("uname").value.trim(); if (!user) return;
   $("go").disabled = true; $("lerr").textContent = "";
   try {
@@ -399,10 +400,17 @@ async function doLogin(){
     const j = await r.json();
     if (j.error) throw new Error(j.error);
     S.sid = j.sid; S.me = j.user; startApp();
-  } catch(e){ $("lerr").textContent = e.message; }
+  } catch(e){
+    /* After a page reload the previous session's logout beacon may still be in
+       flight, so the server briefly still sees this user online: retry. */
+    if (qs.get("as") && attempt < 3 && /already connected/i.test(e.message)){
+      setTimeout(() => doLogin(attempt + 1), 400); return;
+    }
+    $("lerr").textContent = e.message;
+  }
   $("go").disabled = false;
 }
-$("go").onclick = doLogin;
+$("go").onclick = () => doLogin();
 $("uname").addEventListener("keydown", e => { if (e.key === "Enter") doLogin(); });
 
 /* ---------- app ---------- */
