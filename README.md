@@ -1,14 +1,22 @@
 # Multi-User Client-Server Messaging Application
 
-OS group project (C, Linux): a multi-threaded messaging server and a CLI client
-demonstrating processes, threads, mutex synchronisation, socket IPC,
-`poll()` I/O multiplexing, SQLite persistent storage, signal handling and a browser UI.
+OS group project (C, Linux): a multi-threaded messaging server, a CLI client and a
+browser UI. It demonstrates processes, threads, mutexes and condition variables
+(a bounded-buffer producer-consumer per connection), lock-free atomics, socket IPC,
+`poll()` I/O multiplexing, SQLite persistent storage and signal handling.
+
+```
+CLI clients ──TCP──┐
+                   ├──> server: main thread (poll/accept)
+browser ─SSE─ gateway.py ──TCP──┘   + per connection: reader thread ─> outbox ─> writer thread
+                                    + session table · commands · stats · SQLite (messages.db)
+```
 
 | Member | Part |
 |---|---|
 | Jofrey | Server core & concurrency (`server.c`, `net.c`, `session.c`, `client_handler.c`) |
-| Ibrahim | Storage & message logic (`db.h`, `db_sqlite.c`, `users.c`, `commands.c`) |
-| Krishang | Client, protocol & tests (`client/`, `docs/PROTOCOL.md`, `tests/`) |
+| Ibrahim | Storage & message logic (`db.h`, `db_sqlite.c`, `users.c`, `commands.c`, `stats.c`) |
+| Krishang | Client, protocol, web UI & tests (`client/`, `web/`, `docs/PROTOCOL.md`, `tests/`) |
 
 ## Quick start
 
@@ -21,6 +29,7 @@ make                          # builds build/server and build/client (gcc, make 
 > getmessages bob
 > deletemessages bob
 > getuserlist
+> stats
 > shutdown
 ```
 
@@ -31,12 +40,15 @@ told "Server shutting down..." and exit cleanly).
 
 ```bash
 python3 web/gateway.py --spawn          # starts the C server + the web UI
-# open http://127.0.0.1:8080   (use --host 0.0.0.0 to allow other machines)
+# http://127.0.0.1:8080        one user per tab
+# http://127.0.0.1:8080/demo   three users side by side + the server console
+# (add --host 0.0.0.0 to allow other machines)
 ```
 
-Browser tabs log in as different users and chat live; messages are stored in SQLite
-(`messages.db`). The gateway needs only Python 3 (no packages) and talks to the
-server over the same TCP protocol as the CLI.
+Each tab chats live through the C server. Under every message you see whether it
+was delivered live or stored in SQLite for an offline user. The System panel shows
+live server stats and every raw protocol line on your connection. The gateway
+needs only Python 3 (no packages) and uses the same TCP protocol as the CLI.
 
 ## Tests
 

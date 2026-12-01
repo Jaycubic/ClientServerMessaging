@@ -8,7 +8,7 @@ This document describes the design of a multi-user messaging system built on the
 
 ### 1.2 Scope
 
-The system has two programs, both written in C for Linux, with no third-party libraries:
+The system has two programs, both written in C for Linux, using only POSIX and the vendored SQLite library:
 
 | Program | Source | Role |
 |---|---|---|
@@ -39,10 +39,10 @@ Every requirement of the assignment brief is mapped to the code that implements 
 | R16 | Client `shutdown` command; server removes user from active list | `CLI_SHUTDOWN`, `session_close()` | `test_shutdown_command_exits_cleanly` |
 | R17 | Only the server stores messages; clients store nothing | client has no file I/O | by design (see 5.5) |
 | R18 | Clients never connect to each other; all routing through server | protocol design | by design (see 2.2) |
-| R19 | Multi-threaded server and client | thread per client; client main + receiver thread | architecture, TSan runs |
-| R20 | Own data structures and message protocol | `session_t`, `rec_t`, `docs/PROTOCOL.md` | unit tests |
+| R19 | Multi-threaded server and client | reader + writer thread per connection; client main + receiver thread | architecture, TSan runs |
+| R20 | Own data structures and message protocol | `session_t`, `outbox_t` ring buffer, `docs/PROTOCOL.md` | unit tests |
 | R21 | OS concepts: processes, threads, mutexes, sockets, I/O multiplexing, persistence, signals | see section 8 | |
-| R22 | Modular code: networking / threading / database / commands in separate files | `net.c`, `client_handler.c` + `session.c`, `db_file.c`, `commands.c` | code layout |
+| R22 | Modular code: networking / threading / database / commands in separate files | `net.c`, `client_handler.c` + `session.c`, `db_sqlite.c`, `commands.c`, `stats.c` | code layout |
 | R23 | Design document with architecture diagram, concurrency design, testing strategy and unit tests | this document | |
 
 ## 2. System architecture
@@ -53,10 +53,10 @@ Every requirement of the assignment brief is mapped to the code that implements 
 
 The system is a classic **client-server** design:
 
-- The **server** is one long-running process. Its *main thread* only waits for new connections, for a shutdown signal and (when run interactively) for console input, using a single `poll()` call. Each accepted connection gets its own **client thread** that owns that socket for its whole lifetime.
+- The **server** is one long-running process. Its *main thread* only waits for new connections, for a shutdown signal and (when run interactively) for console input, using a single `poll()` call. Each accepted connection gets **two threads**: a *reader* that parses and executes the client's commands, and a *writer* that is the only code allowed to write to that socket. They are connected by a bounded **outbox** (producer-consumer queue).
 - Each **client** is a separate OS process with two threads: the *main thread* reads what the user types, the *receiver thread* prints whatever the server sends, so incoming messages appear instantly even while the user is idle or typing.
 - All communication is over **TCP sockets** (the IPC mechanism), using a simple line-based text protocol (section 3).
-- The server is the **single source of truth**: it keeps the session table in memory and the messages in a file.
+- The server is the **single source of truth**: it keeps the session table in memory and the messages in an SQLite file.
 
 ### 2.2 Why every message goes through the server
 
@@ -68,7 +68,8 @@ The brief forbids client-to-client connections. This also solves real problems: 
 |---|---|---|
 | Server process | 1 | Owns the listening socket, session table, storage |
 | Server main thread | 1 | `poll()` on listen socket, signal pipe, stdin; accepts; shutdown orchestration |
-| Server client threads | 1 per connected client (max 64) | Read lines from one socket, authenticate, execute commands, write replies |
+| Server reader threads | 1 per connection (max 64) | Read lines from one socket, authenticate, execute commands, enqueue replies |
+| Server writer threads | 1 per connection (max 64) | Wait on the outbox, write queued lines to the socket |
 | Client processes | 1 per user | One user's session |
 | Client main thread | 1 per client | stdin, command parsing, sending |
 | Client receiver thread | 1 per connected client | recv(), prints server output |
@@ -81,11 +82,12 @@ The brief forbids client-to-client connections. This also solves real problems: 
 |---|---|
 | `src/server.c` | `main()`: options, setup, `poll()` accept loop, signals, graceful shutdown |
 | `src/net.c/.h` | **Networking:** listening socket, safe write helpers, buffered line reader |
-| `src/session.c/.h` | **Threading/shared state:** session table, login, targeted send, broadcast, shutdown helpers, locks |
+| `src/session.c/.h` | **Threading/shared state:** session table, per-connection writer threads and outboxes, login, presence, targeted send, broadcast, shutdown |
+| `src/stats.c/.h` | Lock-free server counters (C11 atomics) reported by `STATS` |
 | `src/client_handler.c/.h` | **Per-connection thread:** login handshake, then command loop |
-| `src/commands.c/.h` | **Command handling:** SEND, GETMSGS, DELMSGS, USERS, QUIT |
+| `src/commands.c/.h` | **Command handling:** dispatch table for SEND, GETMSGS, DELMSGS, USERS, WATCH, STATS, QUIT |
 | `src/db.h`, `src/db_sqlite.c` | **Database:** storage interface and its SQLite implementation (SQLite is vendored in `third_party/sqlite/`); `src/db_file.c` is the alternative flat-file backend (`make DB=file`) |
-| `web/gateway.py`, `web/index.html` | **Web UI:** browser front end plus a stdlib-only gateway that opens one TCP connection per user to the server (section 14) |
+| `web/gateway.py`, `web/index.html`, `web/demo.html` | **Web UI:** browser front end plus a stdlib-only gateway that opens one TCP connection per user to the server (section 14) |
 | `src/users.c/.h` | Valid-user list and username syntax check |
 | `src/log.c/.h` | Thread-safe console event log |
 | `src/protocol.h` | Shared constants and message kinds |
@@ -110,12 +112,16 @@ Every message is **one line of text** ending in `\n` (a trailing `\r` is tolerat
 | C → S | `GETMSGS\|<user>` | Retrieve history with `<user>` |
 | C → S | `DELMSGS\|<user>` | Delete history with `<user>` |
 | C → S | `USERS` | List online users |
+| C → S | `WATCH` | Opt in to `PRESENCE` pushes (used by the web UI) |
+| C → S | `STATS` | Ask for live server counters |
 | C → S | `QUIT` | Disconnect |
 | S → C | `OK\|<info>` / `ERR\|<reason>` | Result of a command |
 | S → C | `UNREAD\|<from>\|<ts>\|<text>` | Offline message, sent right after login |
 | S → C | `MSG\|<from>\|<text>` | Real-time message pushed to an online user |
 | S → C | `HIST\|<from>\|<to>\|<ts>\|<text>` | One stored message in reply to `GETMSGS` |
 | S → C | `USERLIST\|a,b,c` | Online users |
+| S → C | `PRESENCE\|<user>\|online` / `offline` | Pushed to watchers when someone logs in or out |
+| S → C | `STATS\|uptime=..;online=..;...` | Reply to `STATS` |
 | S → C | `SHUTDOWN\|Server shutting down...` | Broadcast at server shutdown |
 
 The full specification with an example conversation is in `docs/PROTOCOL.md`.
@@ -134,7 +140,7 @@ A connection that is `CONNECTED` but not `LOGGED_IN` never appears in the user l
 
 ### 3.4 Request/response discipline
 
-After login every command line gets **exactly one** terminating reply (`OK|`, `ERR|` or `USERLIST|`; `GETMSGS` sends its `HIST|` lines first and ends with `OK|`). `MSG|` pushes can arrive at any time between replies, which is exactly why the client needs a separate receiver thread.
+After login every command line gets **exactly one** terminating reply (`OK|`, `ERR|`, `USERLIST|` or `STATS|`; `GETMSGS` sends its `HIST|` lines first and ends with `OK|`). `MSG|` (and, after `WATCH`, `PRESENCE|`) pushes can arrive at any time between replies, which is exactly why the client needs a separate receiver thread. `PRESENCE` is opt-in so the CLI protocol is unchanged.
 
 ## 4. Server design
 
@@ -152,40 +158,54 @@ The main thread calls `poll()` on up to three descriptors:
 2. the read end of the **wake pipe** (written by the signal handler),
 3. **stdin**, only when it is a terminal (so the operator can type `shutdown` or `users`).
 
-When the listening socket is readable the thread calls `accept()`, claims a slot with `session_open()`, sets a send timeout on the socket and starts a detached client thread. If the table is full the client gets `ERR|Server full` and is closed.
+When the listening socket is readable the thread calls `accept()`, claims a slot with `session_open()`, sets a send timeout on the socket and starts a detached reader thread (`session_open()` has already started the connection's writer thread). If the table is full the client gets `ERR|Server full` and is closed.
 
 **Why `poll()` + a self-pipe?** A thread blocked in `accept()` cannot also notice Ctrl+C. Signal handlers may only call async-signal-safe functions, so the handler does the one safe thing, `write()` one byte to a pipe, and `poll()` wakes up immediately. This is the standard way to combine signals with I/O multiplexing and avoids races.
 
-### 4.3 Thread per client
+### 4.3 Two threads per connection
 
-Each `client_thread` runs this loop: read one line (`lr_read`), if not yet logged in run `do_login()` else `cmd_handle()`; on EOF/error/QUIT leave the loop, log the disconnect and call `session_close()`.
+The **reader** (`client_thread`) runs this loop: read one line (`lr_read`), if not yet logged in run `do_login()` else `cmd_handle()`; on EOF/error/QUIT leave the loop, log the disconnect and call `session_close()`.
 
-**Why thread-per-client rather than `fork()` or a single-threaded `select()` loop?**
+The **writer** (`writer_main` in `session.c`) is the consumer of the connection's outbox: it sleeps on `not_empty`, pops one line, releases the lock, writes the line, and repeats. Every reply, every `MSG` pushed by another user and the shutdown notice reach the socket only through this thread.
+
+**Why a separate writer?** In a design where the sender writes directly to the recipient's socket, `SEND` holds the global `delivery_lock` while blocked in `send()`. One client that stops reading then stalls every sender and every login for up to the send timeout. With the outbox, a sender only enqueues (O(1), memory only). A slow client fills its own outbox; a producer that finds it full waits at most 2 s on `not_full`, and if the client is still 256 lines behind it is disconnected as a *slow consumer*. No one else is ever delayed by it.
+
+**Why threads rather than `fork()` or a single-threaded `select()` loop?**
 
 | Option | Verdict |
 |---|---|
 | `fork()` per client | Separate address spaces cannot share the session table or message store without shared memory or extra IPC. Too heavy for a shared-state chat server. |
 | One thread + `poll()` for all clients | Efficient, but every client needs a hand-written state machine for partial reads/writes; one slow operation (disk `fsync`) would stall everyone. |
-| **Thread per client** | Shared memory makes the shared session table natural; the per-client code is simple straight-line logic; a blocked `recv()` costs only that client's thread. At the required scale (5..64 clients) thread cost is irrelevant. **Chosen.** |
+| **Threads per connection** | Shared memory makes the shared session table natural; the per-client code is simple straight-line logic; a blocked `read()` or `write()` costs only that connection's thread. At the required scale (5..64 clients, so at most 129 threads) thread cost is irrelevant. **Chosen.** |
 
 The main thread still uses `poll()` (I/O multiplexing) for accept/signals/console, so both concepts are demonstrated.
 
 ### 4.4 The session table
 
 ```c
+typedef struct {                       /* bounded buffer, one per connection */
+    char *line[OUTBOX_CAP];            /* ring of malloc'd lines (256)        */
+    int   head, len;
+    int   closing, dead;
+    pthread_mutex_t lock;
+    pthread_cond_t  not_empty, not_full;
+} outbox_t;
+
 typedef struct session {
-    slot_state_t state;        /* SLOT_FREE | SLOT_CONNECTED | SLOT_LOGGED_IN */
-    int  fd;                   /* the client's socket */
-    char name[MAX_USERNAME+1]; /* valid once LOGGED_IN */
-    char addr[64];             /* "ip:port" for the log */
-    pthread_mutex_t wlock;     /* serialises writes to fd */
+    slot_state_t state;        /* FREE | CONNECTED | LOGGED_IN | CLOSING */
+    int  fd;                   /* the client's socket                    */
+    int  watch;                /* receives PRESENCE pushes               */
+    char name[MAX_USERNAME+1]; /* valid once LOGGED_IN                   */
+    char addr[64];             /* "ip:port" for the log                  */
+    pthread_t writer;          /* this connection's writer thread        */
+    outbox_t  out;
 } session_t;
 static session_t table[MAX_CLIENTS];   /* guarded by table_lock */
 ```
 
-A fixed array of 64 slots is used instead of a linked list because it needs no allocation (no leaks, no fragmentation), slot lookup is a trivial scan over a tiny array, and the capacity limit gives a natural "server full" policy. Every connection owns a slot from `accept()` until `session_close()` (not only after login) so that shutdown can reach connections that have not logged in yet.
+A fixed array of 64 slots is used instead of a linked list because it needs no allocation (no leaks, no fragmentation), slot lookup is a trivial scan over a tiny array, and the capacity limit gives a natural "server full" policy. Every connection owns a slot from `accept()` until `session_close()` (not only after login) so that shutdown can reach connections that have not logged in yet. `CLOSING` exists so a slot is invisible to lookups while its writer drains, but cannot be reused until the writer has been joined.
 
-Operations (all take `table_lock`): `session_open`, `session_login` (atomic duplicate check + claim), `session_close`, `session_send_user`, `session_list`, `session_is_online`, `session_broadcast`, `session_shutdown_all`, `session_wait_empty`.
+Operations (all take `table_lock`): `session_open`, `session_login` (atomic duplicate check + claim + `PRESENCE` to watchers), `session_set_watch`, `session_close`, `session_send_user`, `session_list`, `session_is_online`, `session_broadcast`, `session_shutdown_all`, `session_wait_empty`.
 
 ### 4.5 Login (authentication, duplicate prevention, unread delivery)
 
@@ -194,17 +214,18 @@ Operations (all take `table_lock`): `session_open`, `session_login` (atomic dupl
 1. The first line must be `CONNECT|<user>`.
 2. The name must be well-formed (`[A-Za-z0-9_.-]`, 1-32 chars) **and** present in `users.txt`. Well-formedness is checked first so a hostile name such as `../etc/passwd` or one containing `|` is rejected before it touches any other code.
 3. Under the **delivery lock**, `session_login()` checks all slots for the same name and claims it inside one critical section. Two simultaneous logins of the same name cannot both succeed.
-4. Still under the delivery lock, unread messages are fetched (and marked delivered) and sent: first `OK|Welcome <user> (<n> unread)`, then `n` `UNREAD|` lines.
+4. Still under the delivery lock, unread messages are fetched (and marked delivered) and queued: first `OK|Welcome <user> (<n> unread)`, then `n` `UNREAD|` lines.
+5. Every session that sent `WATCH` is told `PRESENCE|<user>|online`; `session_close()` later sends `offline`.
 
 ### 4.6 Command handling
 
-`cmd_handle()` splits the line at the first `|` and dispatches case-insensitively. For `SEND` the arguments are split with a *limit* (`<to>` / `<text>`), so `|` inside the text survives. Validation order for `SEND`: recipient well-formed and in the user list, not yourself, text non-empty, text ≤ 1024 bytes.
+`cmd_handle()` splits the line at the first `|` and looks the command up case-insensitively in a **dispatch table** (`{ "SEND", do_send }, ...`). Adding a command means one handler and one table row; the table is also the authoritative list of what the server understands. For `SEND` the arguments are split with a *limit* (`<to>` / `<text>`), so `|` inside the text survives. Validation order for `SEND`: recipient well-formed and in the user list, not yourself, text non-empty, text ≤ 1024 bytes.
 
 ![Figure 5: Sending a message](images/seq_send.png)
 
 ### 4.7 Graceful shutdown
 
-The sequence is shown in Figure 3. The key steps are: stop accepting; broadcast `SHUTDOWN|Server shutting down...`; call `shutdown(fd, SHUT_RDWR)` on every socket so threads blocked in `recv()` wake up with EOF and clean up themselves; wait on a condition variable until the table is empty (5 s timeout as a safety net); close the store (final `fsync`); exit with status 0.
+The sequence is shown in Figure 3. The key steps are: stop accepting; **enqueue** `SHUTDOWN|Server shutting down...` for every user; mark every outbox `closing`. Each writer flushes what is queued (so the notice really arrives), then calls `shutdown(fd, SHUT_RDWR)`, which wakes its reader with EOF; the reader calls `session_close()`, which joins the writer and frees the slot. The main thread waits on the `table_empty` condition variable (5 s timeout as a safety net), closes the store and exits with status 0.
 
 Three triggers all use the same path: **SIGINT** (Ctrl+C), **SIGTERM**, and the console command `shutdown`.
 
@@ -218,9 +239,9 @@ The brief requires the client to read user commands and incoming messages at the
 
 ### 5.2 Parser and formatter are pure functions
 
-`cli_parse()` turns user input into a protocol line or an action; `cli_format()` turns a server line into display text. Neither touches sockets or the terminal, so they are unit-tested exhaustively (81 checks) without any network.
+`cli_parse()` turns user input into a protocol line or an action; `cli_format()` turns a server line into display text. Neither touches sockets or the terminal, so they are unit-tested exhaustively (85 checks) without any network.
 
-Commands accepted: `connect <ip> <user> [port]`, `sendmessage <user> <message>`, `getmessages <user>`, `deletemessages <user>`, `getuserlist`, `shutdown`, `help`. Before connecting, only `connect`, `help` and `shutdown` are legal.
+Commands accepted: `connect <ip> <user> [port]`, `sendmessage <user> <message>`, `getmessages <user>`, `deletemessages <user>`, `getuserlist`, `stats`, `shutdown`, `help`. Before connecting, only `connect`, `help` and `shutdown` are legal.
 
 ### 5.3 Login handshake
 
@@ -254,6 +275,8 @@ messages(id INTEGER PRIMARY KEY AUTOINCREMENT,
 INDEX idx_unread (recipient, delivered)      INDEX idx_pair (sender, recipient)
 ```
 
+![Figure 7: Data structures in memory and on disk](images/datastructures.png)
+
 `db_save` is an `INSERT`; `db_take_unread` runs `SELECT ... WHERE recipient=? AND delivered=0` and the `UPDATE ... SET delivered=1` inside one `BEGIN IMMEDIATE` transaction; `db_history` selects both directions of a pair ordered by `id`; `db_delete` is a `DELETE` on both directions. All statements are prepared with bound parameters, so message text can never be interpreted as SQL.
 
 The SQLite amalgamation (`sqlite3.c`, public domain) is vendored in `third_party/sqlite/`, so the project still builds with just `gcc` and `make`. The earlier flat-file implementation (`src/db_file.c`, an append-only log with `fsync` and atomic `rename()`) is kept behind the same `db.h` interface and can be selected with `make DB=file`; it is still unit tested (`test_db_file`).
@@ -284,7 +307,9 @@ One mutex protects the single SQLite connection. Every public function holds it 
 | Shared data | Protected by | Used by |
 |---|---|---|
 | Session table (state, name, fd, count) | `table_lock` | all client threads, main thread |
-| Bytes written to one client socket | per-session `wlock` | a thread replying to its own client, other threads pushing `MSG`/broadcast |
+| One connection's outbox (ring buffer, flags) | per-session outbox `lock` + `not_empty` / `not_full` | producers: its reader, other readers pushing `MSG`, main thread at shutdown; consumer: its writer |
+| Bytes written to one client socket | nothing needed: only that connection's writer thread ever writes | |
+| Server counters | C11 atomics (`atomic_fetch_add`, compare-and-swap) | every thread |
 | "is X online + store" vs "login + fetch unread" | `delivery_lock` | `do_send()`, `do_login()` |
 | SQLite connection | db mutex (in `db_sqlite.c`) | every `db_*` call |
 | Console log output | `log_lock` | every thread |
@@ -293,7 +318,7 @@ One mutex protects the single SQLite connection. Every public function holds it 
 
 ### 7.2 Lock order and deadlock freedom
 
-**Order: `delivery_lock` → `table_lock` → `wlock`.** Every code path that holds more than one lock acquires them in this order and releases in reverse. The db and log mutexes are *leaf* locks (nothing else is acquired while holding them). Because a total order exists, no circular wait can form, so deadlock is impossible. Two paths illustrate it: `do_send` takes `delivery_lock`, then `session_send_user` takes `table_lock` then the target's `wlock`; a thread replying to its own client takes only `wlock`.
+**Order: `delivery_lock` → `table_lock` → outbox `lock`.** Every code path that holds more than one lock acquires them in this order and releases in reverse. The db and log mutexes are *leaf* locks (nothing else is acquired while holding them). Because a total order exists, no circular wait can form, so deadlock is impossible. Two paths illustrate it: `do_send` takes `delivery_lock`, then `session_send_user` takes `table_lock` then the target's outbox lock; a reader replying to its own client takes only its outbox lock. The writer never holds its outbox lock while writing to the socket, so no lock is ever held across network I/O.
 
 ### 7.3 Race conditions found and how each is prevented
 
@@ -301,29 +326,29 @@ One mutex protects the single SQLite connection. Every public function holds it 
 |---|---|---|
 | Two logins of the same name at the same instant | Both pass a "not online" check, two sessions exist | Check and claim in **one** `table_lock` critical section; tested with 32 racing threads × 20 rounds and 12 racing TCP clients |
 | Message arrives while the receiver is logging in | Sender sees "offline", stores message; receiver already fetched its unread list; message stranded until next login | `delivery_lock` makes "online check + store" and "login + fetch unread" mutually exclusive; tested by `test_message_during_login_never_lost` (every message appears exactly once) |
-| A reply and a pushed `MSG` written to the same socket by two threads | Bytes of two lines interleave and corrupt both | per-session `wlock`; tested with 8 threads × 200 lines |
-| Write to a closed (or reused) descriptor | Data to the wrong user, or EBADF | `session_close()` marks the slot free **and** closes the fd under `table_lock`; other threads only write to a slot they found `LOGGED_IN` under that same lock |
+| A reply and a pushed `MSG` written to the same socket by two threads | Bytes of two lines interleave and corrupt both | Only the connection's writer thread writes; lines are queued whole; tested with 8 threads × 200 lines |
+| Write to a closed (or reused) descriptor | Data to the wrong user, or EBADF | `session_close()` marks the slot `CLOSING`, joins the writer, and only then closes the fd and frees the slot; producers only enqueue to slots they found `LOGGED_IN` under `table_lock` |
 | Signal handler touching shared data | Corrupted state, deadlock (non-async-signal-safe call) | The handler only `write()`s one byte to a pipe |
-| Writing to a client that stopped reading | A pushing thread blocks forever holding `table_lock`, freezing everyone | `SO_SNDTIMEO` of 3 s on every client socket |
+| A client that stopped reading | Senders block in `send()` while holding a global lock, freezing everyone | Senders only enqueue; the client's own writer blocks (bounded by `SO_SNDTIMEO` 3 s); a full outbox for 2 s disconnects it; tested by `test_slow_consumer_disconnected` |
 | `SIGPIPE` on writing to a closed peer | Process killed | `MSG_NOSIGNAL` on every `send()` and `SIGPIPE` ignored |
 | Threads still running at exit | Use-after-free of tables | `session_wait_empty()` (condition variable) before closing the store |
 
 ### 7.4 Fairness and scalability notes
 
-`table_lock` is held only for short operations (a scan over 64 slots plus at most one bounded `send()`), so contention is negligible for the required load. The store serialises writes; this would be the first thing to change (finer-grained locks or SQLite) if the system had to serve thousands of clients.
+`table_lock` and `delivery_lock` are held only for memory operations (a scan over 64 slots and an O(1) enqueue), never across network I/O, so contention is negligible. The remaining serialisation point is the single SQLite connection; the next step for thousands of clients would be a connection per thread (SQLite WAL allows concurrent readers) and an event-driven (`epoll`) front end instead of two threads per connection.
 
 ## 8. Operating-system concepts used
 
 | Concept (from the brief) | Where and how |
 |---|---|
 | **Process management** | Server and every client are separate processes (`fork`/`exec` by the shell); the server serves multiple client processes concurrently |
-| **Concurrency and threading** | `pthread_create` (detached) per client in `server.c`; client main + receiver thread |
-| **Synchronisation** | `pthread_mutex_t` (`table_lock`, `delivery_lock`, `wlock`, db mutex, `log_lock`), `pthread_cond_t` (`table_empty`) with `pthread_cond_timedwait` |
+| **Concurrency and threading** | Reader thread (detached) and writer thread (joined) per connection; client main + receiver thread |
+| **Synchronisation** | `pthread_mutex_t` (`delivery_lock`, `table_lock`, outbox locks, db mutex, `log_lock`); `pthread_cond_t` (`not_empty`, `not_full`, `table_empty`) with `pthread_cond_timedwait`; the **bounded-buffer producer-consumer** problem solved in `session.c`; lock-free C11 atomics in `stats.c` |
 | **Inter-process communication** | TCP stream sockets: `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`; a pipe is used for signal-to-thread communication |
 | **I/O management** | `poll()` multiplexing in the server main loop and client main loop; `SO_SNDTIMEO`/`SO_RCVTIMEO` timeouts; handling of partial reads/writes and `EINTR` |
-| **File system and persistence** | `open`, `write`, `fsync`, `rename`, `fopen("a")`, file permissions 0600, crash recovery by log replay |
+| **File system and persistence** | SQLite file with a write-ahead log and `synchronous=FULL` (`fsync` before acknowledging), `umask` so the file is 0600, crash recovery by WAL replay; the alternative flat-file backend uses `fsync` + atomic `rename()` |
 | **Signal handling** | `sigaction` for `SIGINT`/`SIGTERM`; async-signal-safe handler + self-pipe; `SIGPIPE` ignored; graceful shutdown broadcast |
-| Memory management | Fixed-size session table (no heap), growable record array with `realloc`, ownership rules for `db_take_unread()` results (`db_free`) |
+| Memory management | Fixed-size session table, heap-allocated outbox lines with clear ownership (producer `strdup`s, consumer `free`s), ownership rules for `db_*` results (`db_free`) |
 
 ## 9. Error handling and edge cases
 
@@ -337,10 +362,11 @@ One mutex protects the single SQLite connection. Every public function holds it 
 | Unknown command, empty line, NUL bytes | `ERR\|Unknown command`; server unaffected |
 | Line longer than 2048 bytes | `ERR\|Line too long`, connection closed |
 | Message split across TCP packets / CRLF line endings | Handled by the buffered line reader |
-| Peer disconnects abruptly | EOF/error on `recv()` → slot freed, user removed from the list, logged |
+| Peer disconnects abruptly | EOF/error on `read()` → slot freed, user removed from the list, watchers told `PRESENCE|offline`, logged |
+| Client stops reading (slow consumer) | Its outbox fills; after 2 s it is disconnected; other users are never delayed |
 | Message for an offline user | Stored undelivered; delivered once at next login |
 | Server killed (`kill -9`) | Clients detect EOF and exit with code 1; stored messages survive on disk |
-| Corrupt or torn data file | Bad lines skipped and logged, rest recovered |
+| Crash during a write | SQLite rolls back the unfinished transaction on next start; acknowledged messages are kept |
 | Disk write failure on save | Client receives `ERR\|Storage failure, message not saved`; the message is never reported as stored |
 
 ## 10. Testing strategy
@@ -350,12 +376,13 @@ One mutex protects the single SQLite connection. Every public function holds it 
 | Level | Tool | What it proves | Size |
 |---|---|---|---|
 | Unit: net | `tests/test_net.c` | Line reader (partial reads, CRLF, over-long, EOF), safe writer, SIGPIPE safety | 19 checks |
-| Unit: session | `tests/test_session.c` | Login, duplicate rejection, relogin, capacity, broadcast, shutdown wake-up, **32-thread duplicate-login race ×20**, **8×200 concurrent writes without interleaving** | 141 checks |
-| Unit: commands | `tests/test_commands.c` | Every command including error paths | 29 checks |
-| Unit: storage | `tests/test_db.c` | Semantics, persistence across restart, delivered flag, delete+compaction, escaping, corrupt/torn files, 0600 mode, limits, **8-writer concurrency**, mixed concurrent operations | 56 checks |
-| Unit: client | `tests/test_cli.c` | Parser and formatter, malformed input | 81 checks |
+| Unit: session | `tests/test_session.c` | Login, duplicate rejection, relogin, capacity, broadcast, shutdown wake-up, **32-thread duplicate-login race ×20**, **8×200 concurrent writes without interleaving**, presence pushes, **slow-consumer disconnect**, outbox flushed on close | 150 checks |
+| Unit: commands | `tests/test_commands.c` | Every command including error paths, `WATCH`, `STATS` | 36 checks |
+| Unit: storage | `tests/test_db_sqlite.c`, `tests/test_db_file.c` | Semantics, persistence across restart, delivered flag, delete, 0600 mode, limits, **8-writer concurrency**, mixed concurrent operations (both backends) | 48 + 56 checks |
+| Unit: client | `tests/test_cli.c` | Parser and formatter, malformed input | 85 checks |
 | Integration (raw protocol) | `tests/integration.py` | Real server binary over TCP: 8 concurrent clients, duplicate/invalid login, live and offline delivery, history/delete, malformed input, server-full, **8-client × 60-message ring stress**, login-vs-send race, SIGINT/SIGTERM broadcast, shutdown under load | 25 tests |
 | End-to-end (real client) | `tests/e2e_client.py` | Real client processes against the real server: complete user workflows, 6 concurrent clients, client Ctrl+C / EOF / `shutdown`, server death, **persistence across a server restart** | 22 tests |
+| Web gateway | `tests/web_gateway.py` | Real server + gateway over HTTP/SSE: login rules, live delivery, history, delete, offline/unread, presence pushes, stats, protocol trace, demo page | 7 tests |
 
 ### 10.2 Sanitizers
 
@@ -379,19 +406,20 @@ make asan      # everything under AddressSanitizer + UBSan
 
 ## 12. Limitations and possible extensions
 
-- The server serialises storage writes through one mutex; fine for the required scale, would need finer locking or a database for very large deployments.
+- The server serialises storage through one SQLite connection; fine for the required scale, would need a connection per thread for very large deployments.
 - A live message written to a socket whose peer died silently (no FIN received yet) is recorded as delivered; a delivery acknowledgement in the protocol would close this gap.
 - Usernames are case-sensitive; user list is loaded once at start-up (no reload on change).
 - No encryption or password authentication (out of scope; the brief specifies a valid-user list only). TLS could wrap the socket layer.
-- A single global `delivery_lock` serialises sends and logins; per-recipient locks would increase parallelism.
+- A single global `delivery_lock` serialises sends and logins; it is now held only for memory operations and one SQLite insert, but per-recipient locks would increase parallelism further.
+- Two threads per connection is simple and fast at 64 clients; thousands of clients would call for `epoll` and a worker pool.
 
 ## 13. Module ownership (for the presentation)
 
 | Member | Modules |
 |---|---|
-| **Jofrey** | Server core and concurrency: `server.c`, `net.c`, `session.c`, `client_handler.c`; concurrency and shutdown design (sections 4, 7) |
-| **Ibrahim** | Storage and message logic: `db.h`, `db_sqlite.c`, `users.c`, `commands.c`; storage design (section 6) |
-| **Krishang** | Client, protocol and testing: `client/`, `protocol.h`, `docs/PROTOCOL.md`, test suites; client design and testing (sections 3, 5, 10) |
+| **Jofrey** | Server core and concurrency: `server.c`, `net.c`, `session.c` (writer threads, outboxes, presence), `client_handler.c`; concurrency and shutdown design (sections 4, 7) |
+| **Ibrahim** | Storage and message logic: `db.h`, `db_sqlite.c`, `users.c`, `commands.c` (dispatch table), `stats.c`; storage design (section 6) |
+| **Krishang** | Client, protocol, web UI and testing: `client/`, `protocol.h`, `docs/PROTOCOL.md`, `web/`, test suites; client design, web UI and testing (sections 3, 5, 10, 14) |
 
 Every member is expected to be able to explain **all** modules; `docs/DOCUMENTATION.md` contains a function-by-function walkthrough, a decision log and a viva question bank for that purpose.
 
@@ -406,9 +434,13 @@ browser  --HTTP + Server-Sent Events-->  gateway.py  --TCP, one connection per u
 Design points:
 
 - **The C server stays the single authority.** Each logged-in browser tab gets its *own* TCP connection and speaks the normal line protocol (`CONNECT`, `SEND`, `GETMSGS`...). Duplicate-login rejection, unknown-user errors, offline storage, unread-at-login and the shutdown broadcast therefore behave exactly as for the CLI. The gateway keeps no message data.
-- **Real time via Server-Sent Events.** A reader thread per session turns protocol lines (`MSG`, `UNREAD`, `HIST`, `USERLIST`, `SHUTDOWN`) into JSON events and pushes them down an SSE stream; the browser sends commands with small POST requests.
-- **UI features:** sign-in by picking a valid user, contact list with live online/offline dots (refreshed with `USERS`), unread badges, chat bubbles with timestamps, history loaded from the server, delete conversation, "Server shutting down..." banner, dark/light theme, mobile layout, and an optional live **server console** panel (`--spawn` starts the server from the gateway and streams its log).
+- **Real time via Server-Sent Events.** A reader thread per session turns protocol lines (`MSG`, `UNREAD`, `HIST`, `USERLIST`, `PRESENCE`, `STATS`, `SHUTDOWN`) into JSON events and pushes them down an SSE stream; the browser sends commands with small POST requests. After login the gateway sends `WATCH`, so online dots change the instant someone logs in or out, with no polling.
+- **Layout:** three panes. Conversations (online first, most recent first, unread badges); the chat (grouped bubbles, day dividers, a "new while you were away" divider for stored messages); and a **System inspector**.
+- **Delivery status per message:** the server's reply to `SEND` says whether the message was pushed live or stored, and the UI shows it under the bubble ("Delivered" or "Stored, delivered at next login").
+- **System inspector:** *Server* tab with live counters from `STATS` (online, peak, messages, live vs stored split, uptime, slow clients dropped); *Protocol* tab showing every raw line on this user's TCP connection as it happens; *Console* tab streaming the server's log when the gateway started the server (`--spawn`).
+- **Demo page** (`/demo`): three users side by side plus the server console, so the whole system can be shown on one screen in the viva.
+- Keyboard shortcuts (`/` search, `Esc` back), dark and light themes, phone layout, reduced-motion support.
 - **Safety:** message text is rendered with `textContent` (never as HTML), line breaks and `|` are stripped before they reach the protocol, request bodies are size-limited, the gateway binds to 127.0.0.1 unless told otherwise.
-- **Tests:** `tests/web_gateway.py` starts a real server and gateway and checks login rules, live delivery, history, delete, offline/unread and error paths.
+- **Tests:** `tests/web_gateway.py` starts a real server and gateway and checks login rules, live delivery, history, delete, offline/unread, presence, stats, the protocol trace and error paths.
 
-Run it: `python3 web/gateway.py --spawn` then open `http://127.0.0.1:8080`.
+Run it: `python3 web/gateway.py --spawn`, then open `http://127.0.0.1:8080` (one user per tab) or `http://127.0.0.1:8080/demo` (three users at once).

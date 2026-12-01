@@ -110,7 +110,8 @@ Created by `scripts/setup_csit203_user.sh` (run once by the administrator with s
 |---|---|
 | `src/protocol.h` | Constants (`MAX_LINE`, `MAX_TEXT`, `MAX_USERNAME`, `MAX_CLIENTS`, `DEFAULT_PORT`) and the names of all message kinds. Shared by server and client. |
 | `src/net.c`, `net.h` | Networking helpers: `net_listen`, `net_write_all`, `net_write_line`, `net_set_send_timeout` and the buffered `line_reader_t` (`lr_init`, `lr_read`). Used by server **and** client. |
-| `src/session.c`, `session.h` | The table of connections and logged-in users and all locking around it. |
+| `src/session.c`, `session.h` | The table of connections and logged-in users, each connection's writer thread and outbox, and all locking around them. |
+| `src/stats.c`, `stats.h` | Lock-free server counters (C11 atomics) for the `STATS` command. |
 | `src/client_handler.c`, `.h` | The function each server thread runs: login, then command loop. |
 | `src/commands.c`, `.h` | What each protocol command does on the server. |
 | `src/db.h` | The storage interface (what the server needs from a database). |
@@ -140,13 +141,14 @@ The best way to understand the code is to follow what happens when alice types `
 4. **Server client-thread for alice** (created earlier in `server.c` by `pthread_create(client_thread)`) is blocked inside **`lr_read()`** in `client_handler.c`. Data arrives, `lr_read` finds a complete line and returns it.
 5. Alice is already logged in, so `client_thread` calls **`cmd_handle(s, "SEND|bob|hi")`** (`commands.c`). It splits at the first `|` into command `SEND` and args `bob|hi` and calls **`do_send()`**.
 6. `do_send()` splits args into `to="bob"`, `text="hi"` and validates: `check_user_arg` (well-formed and in `users.txt`), not alice herself, text not empty, text ≤ 1024.
-7. It takes **`session_delivery_lock()`**, builds the push line `MSG|alice|hi`, and calls **`session_send_user("bob", ...)`** (`session.c`). That takes `table_lock`, finds bob's slot (`SLOT_LOGGED_IN` with matching name), takes bob's `wlock`, writes the line to bob's socket and unlocks. Returns 0 if bob is online and the write worked, otherwise -1.
-8. `do_send()` calls **`db_save(alice, bob, "hi", delivered)`** (`db_file.c`): under the db mutex it fills a `rec_t`, appends a line to `messages.db`, `fsync`s, and only then counts the record. Then it releases the delivery lock.
+7. It takes **`session_delivery_lock()`**, builds the push line `MSG|alice|hi`, and calls **`session_send_user("bob", ...)`** (`session.c`). That takes `table_lock`, finds bob's slot (`SLOT_LOGGED_IN` with matching name) and **enqueues** a copy of the line in bob's outbox (taking bob's outbox lock for a moment and signalling `not_empty`). Returns 0 if bob is online and the line was queued, otherwise -1. Nothing in this step touches the network.
+8. `do_send()` calls **`db_save(alice, bob, "hi", delivered)`** (`db_sqlite.c`): under the db mutex it runs a prepared `INSERT`; with `synchronous=FULL` SQLite has `fsync`ed the write-ahead log before it returns. Then `do_send()` releases the delivery lock.
+8b. Meanwhile **bob's writer thread** (started by `session_open()` when bob connected) wakes on `not_empty`, pops `MSG|alice|hi`, releases the outbox lock and writes the line to bob's socket.
 9. `do_send()` replies to alice via **`reply()` → `session_send()`**: `OK|Delivered to bob` (or `OK|bob is offline, message stored`) and logs `alice -> bob: message (delivered)` on the server console.
 10. **Bob's client receiver thread** is blocked in `lr_read()`. It gets `MSG|alice|hi`, calls **`cli_format()`** which produces `Message from alice: hi`, and **`ui_print()`** prints it (clearing and redrawing the prompt on a terminal).
 11. **Alice's client receiver thread** receives `OK|Delivered to bob`, formats it as `Delivered to bob`, prints it.
 
-Offline case: in step 7 bob is not in the table so `session_send_user` returns -1 and the record is saved with `delivered = 0`. When bob later logs in, `do_login()` calls `db_take_unread("bob")`, which returns the undelivered records and marks them delivered (appending a `V` line to the file), and the server sends them as `UNREAD|alice|<time>|hi`.
+Offline case: in step 7 bob is not in the table so `session_send_user` returns -1 and the record is saved with `delivered = 0`. When bob later logs in, `do_login()` calls `db_take_unread("bob")`, which returns the undelivered records and marks them delivered (one SQLite transaction), and the server sends them as `UNREAD|alice|<time>|hi`.
 
 <!-- pagebreak -->
 
@@ -185,33 +187,45 @@ Only `#define`s. `MAX_USERNAME 32`, `MAX_LINE 2048` (longest line), `MAX_TEXT 10
 - *Why:* TCP does not preserve message boundaries: one `recv` may return half a line, or three lines at once. The buffer reassembles lines correctly in both cases (tested with byte-by-byte writes).
 - *Edge:* an over-long line returns `LR_TOO_LONG` and the caller closes the connection, which prevents a client from making the server buffer unbounded data.
 
-## 4.3 `session.c` (connection table and locking)
+## 4.3 `session.c` (connection table, writer threads, outboxes)
 
-State: `table[MAX_CLIENTS]`, `table_lock`, `table_empty` (condition variable), `delivery_lock`, `used_slots`.
+State: `table[MAX_CLIENTS]`, `table_lock`, `table_empty` (condition variable), `delivery_lock`, `used_slots`. Each slot has an `outbox_t`: a ring buffer of `OUTBOX_CAP` (256) heap-allocated lines with `head`, `len`, `closing`, `dead`, one mutex and two condition variables (`not_empty`, `not_full`), plus the `pthread_t` of its writer thread.
 
-**`void session_table_init(void)`** zeroes every slot, sets `fd = -1`, initialises each slot's `wlock`. Called once at start (and by unit tests to reset).
+**The idea in one sentence:** every connection has exactly one thread that writes to its socket (the *writer*); everybody else only puts lines in that connection's outbox. This is the bounded-buffer producer-consumer problem from the OS course.
 
-**`session_t *session_open(int fd, const char *addr)`** finds the first `SLOT_FREE` slot under `table_lock`, marks it `SLOT_CONNECTED`, stores `fd`/address, increments `used_slots`, returns it, or `NULL` if all 64 are used (server full). *Why claim at accept time:* shutdown must be able to reach connections that never logged in.
+**`static int outbox_put(session_t *s, const char *line, int patient)`** (producer). `strdup`s the line, locks the outbox. If full and `patient`, waits on `not_full` with a 2 s deadline (`pthread_cond_timedwait`); if still full, the client is a *slow consumer*: `outbox_kill()` marks it dead, frees the backlog and `shutdown()`s the socket, and `stats_slow_consumer()` counts it. Otherwise appends at `(head + len) % CAP`, signals `not_empty`. Returns -1 if the outbox is closing, dead or full.
 
-**`int session_login(session_t *s, const char *name)`** under `table_lock` scans all slots; if another slot is `SLOT_LOGGED_IN` with the same name returns -1, otherwise copies the name into `s` and sets `SLOT_LOGGED_IN`, returns 0. *Why one critical section:* check and claim must be indivisible or two threads could both pass the check (the classic check-then-act race).
+**`static void *writer_main(void *arg)`** (consumer). Loop: wait on `not_empty` while empty and not closing; pop the line at `head`; broadcast `not_full`; **unlock**; `net_write_line()`; `free`; relock. A failed write kills the outbox. When closing and drained (or dead) it leaves the loop and calls `shutdown(fd, SHUT_RDWR)`, which wakes this connection's reader if it is blocked in `read()`. *Why unlock before writing:* no lock is ever held across network I/O, so a stalled client cannot hold up anyone else.
 
-**`void session_close(session_t *s)`** under `table_lock`: if not already free, mark `SLOT_FREE`, clear the name, `close(fd)`, `fd = -1`, `used_slots--`, and `pthread_cond_broadcast(&table_empty)` when it reaches 0. *Why close the fd inside the lock:* other threads write to a slot only after finding it `LOGGED_IN` under the same lock, so they can never write to a closed or recycled descriptor.
+**`void session_table_init(void)`** zeroes every slot, sets `fd = -1`, initialises each outbox's mutex and condition variables. Called once at start (and by unit tests to reset).
 
-**`int session_send(session_t *s, const char *line)`** locks the session's own `wlock`, writes the line, unlocks. Used by a thread replying to *its own* client.
+**`session_t *session_open(int fd, const char *addr)`** claims the first `SLOT_FREE` slot under `table_lock` (state `CONNECTED`, resets the outbox), then starts the slot's writer thread. Returns `NULL` if all 64 are used or the thread cannot be created. *Why claim at accept time:* shutdown must be able to reach connections that never logged in.
 
-**`int session_send_user(const char *name, const char *line)`** locks `table_lock`, finds the logged-in slot named `name`, locks that slot's `wlock`, writes, unlocks both. Returns 0 on success, -1 if the user is not online or the write failed. Lock order table → wlock.
+**`int session_login(session_t *s, const char *name)`** under `table_lock` scans all slots; if another slot is `LOGGED_IN` with the same name returns -1, otherwise claims the name, sets `LOGGED_IN`, enqueues `PRESENCE|name|online` for every watcher and records the login in `stats`. *Why one critical section:* check and claim must be indivisible or two threads could both pass the check (the classic check-then-act race).
 
-**`int session_list(char *out, size_t outsz)`** builds `alice,bob,carol` of all logged-in names into `out` (stops cleanly if the buffer is too small), returns the count.
+**`void session_close(session_t *s)`** three phases. (1) Under `table_lock`: tell watchers `PRESENCE|name|offline`, set state `CLOSING` (invisible to lookups, but the slot cannot be reused yet). (2) Set the outbox `closing`, signal the writer, `pthread_join` it: anything already queued, such as `OK|Goodbye`, is flushed first. (3) Under `table_lock`: free leftovers, `close(fd)`, state `FREE`, `used_slots--`, broadcast `table_empty` at zero. *Why join before close:* the writer uses the fd; closing it first could make the writer write to a recycled descriptor.
+
+**`int session_send(session_t *s, const char *line)`** = `outbox_put(s, line, 1)`. Used by a reader replying to *its own* client.
+
+**`int session_send_user(const char *name, const char *line)`** under `table_lock` finds the logged-in slot named `name` and enqueues. Returns 0 if queued, -1 if not online (or disconnected as a slow consumer). Lock order table → outbox.
+
+**`void session_set_watch(session_t *s, int on)`** turns `PRESENCE` pushes on for this session (the `WATCH` command).
+
+**`int session_list(char *out, size_t outsz)`** builds `alice,bob,carol` of all logged-in names (stops cleanly if the buffer is too small), returns the count.
 
 **`int session_is_online(const char *name)`**, **`int session_count(void)`** simple locked queries.
 
-**`int session_broadcast(const char *line)`** writes a line to every logged-in session (each under its `wlock`); returns how many were reached. Used for the shutdown notice.
+**`int session_broadcast(const char *line)`** enqueues a line for every logged-in session; returns how many accepted it. Used for the shutdown notice.
 
-**`void session_shutdown_all(void)`** calls `shutdown(fd, SHUT_RDWR)` on every occupied slot. *Why:* a thread blocked in `recv()` returns 0 (EOF) as soon as its socket is shut down, so every client thread wakes and cleans up by itself.
+**`void session_shutdown_all(void)`** sets `closing` on every occupied slot's outbox and wakes its writer. Each writer flushes (so the shutdown notice really goes out), then shuts the socket down, which wakes the reader with EOF.
 
-**`int session_wait_empty(int seconds)`** waits on `table_empty` with `pthread_cond_timedwait` until `used_slots == 0` or the deadline; returns 1 if empty. Standard condition-variable pattern: lock, `while (condition not met) wait`, unlock.
+**`int session_wait_empty(int seconds)`** waits on `table_empty` with `pthread_cond_timedwait` until `used_slots == 0` or the deadline; returns 1 if empty. Standard pattern: lock, `while (condition not met) wait`, unlock.
 
 **`session_delivery_lock()/unlock()`** lock/unlock `delivery_lock`. See Part 5.4.
+
+## 4.3b `stats.c` (lock-free counters)
+
+`atomic_long` counters (connections, logins, messages, live, stored, slow drops, peak online, start time). Increments use `atomic_fetch_add`, which is indivisible without a mutex. `stats_login()` keeps the **peak** with a compare-and-swap loop: read the current peak; if ours is bigger try `atomic_compare_exchange_weak`; if another thread changed it meanwhile, the call reloads the value and we retry. `stats_format()` produces the `STATS` reply `uptime=..;online=..;peak=..;...`. The console command `stats` prints the same line.
 
 ## 4.4 `client_handler.c` (the server thread for one client)
 
@@ -228,7 +242,7 @@ Any failure returns -1 and the caller closes the connection. *Why hold the deliv
 
 **`static void reply(session_t *s, const char *kind, const char *fmt, ...)`** printf-style helper: formats the body, prefixes `kind|`, sends with `session_send`.
 
-**`static int check_user_arg(session_t *s, const char *user)`** returns 1 if `user` is well-formed and in the valid-user list; otherwise replies `ERR|Invalid user '<user>'` and returns 0. Shared by SEND, GETMSGS, DELMSGS so all give the same error.
+**`static int check_user_arg(session_t *s, const char *user, const char *usage)`** returns 1 if `user` is present, well-formed and in the valid-user list; otherwise replies `ERR|Usage: ...` (missing) or `ERR|Invalid user '<user>'` and returns 0. Shared by SEND, GETMSGS, DELMSGS so all give the same error.
 
 **`static void do_send(session_t *s, char *args)`** steps: find the second `|` (missing → `ERR|Usage…`); validate recipient, not self, non-empty, ≤ `MAX_TEXT`; build `MSG|<me>|<text>`; **under `delivery_lock`** try `session_send_user` then `db_save(…, delivered)`; reply `OK|Delivered to X`, `OK|X is offline, message stored` or `ERR|Storage failure…`; log it.
 
@@ -236,9 +250,9 @@ Any failure returns -1 and the caller closes the connection. *Why hold the deliv
 
 **`static void do_deletemessages(session_t *s, const char *user)`** same validation; `db_delete(me, user)` removes messages in both directions; replies `OK|Deleted <n> message(s) with <user>`.
 
-**`static void do_users(session_t *s)`** `session_list` → `USERLIST|a,b,c`.
+**`static int do_users(...)`** `session_list` → `USERLIST|a,b,c`. **`do_watch`** sets the watch flag, replies `OK|Watching presence`. **`do_stats`** replies `STATS|...` from `stats_format()`. **`do_quit`** replies `OK|Goodbye` and returns `CMD_CLOSE`.
 
-**`int cmd_handle(session_t *s, const char *line)`** copies the line, splits at the first `|` into command + args, dispatches with `strcasecmp`; `QUIT` replies `OK|Goodbye` and returns `CMD_CLOSE`; `CONNECT` after login → `ERR|Already connected`; anything else → `ERR|Unknown command`. Always sends exactly one reply (or the HIST…OK group).
+**`int cmd_handle(session_t *s, const char *line)`** copies the line, splits at the first `|` into command + args and looks the command up in the **`COMMANDS[]` dispatch table** (name → handler function pointer) with `strcasecmp`; every handler has the signature `int fn(session_t *, char *args)` and returns `CMD_CONTINUE` or `CMD_CLOSE`. `CONNECT` after login → `ERR|Already connected`; anything not in the table → `ERR|Unknown command`. Always sends exactly one reply (or the HIST…OK group).
 
 ## 4.6 `users.c`
 
@@ -265,7 +279,7 @@ One table `messages(id, sender, recipient, ts, text, delivered)` with two indexe
 
 ## 4.8b Web UI (`web/gateway.py`, `web/index.html`)
 
-`gateway.py` is a stdlib `ThreadingHTTPServer`. `POST /api/login` opens a TCP connection to the C server and sends `CONNECT|user`; on `OK` it creates a `Session` (random id) with a reader thread that converts protocol lines to events: `MSG`->`msg`, `UNREAD`->`unread`, `USERLIST`->`users`, `HIST...OK`->`history`, `SHUTDOWN`->`shutdown`, `OK`/`ERR`->`ok`/`err`. `GET /api/events` is a Server-Sent-Events stream (replayable by event id); other POSTs (`/api/send`, `/api/history`, `/api/delete`, `/api/users`, `/api/logout`) write one protocol line. A FIFO of pending command kinds matches each reply to the command that caused it, because the protocol answers commands in order. `index.html` is plain HTML/CSS/JS with no external libraries.
+`gateway.py` is a stdlib `ThreadingHTTPServer`. `POST /api/login` opens a TCP connection to the C server and sends `CONNECT|user`; on `OK` it creates a `Session` (random id) with a reader thread that converts protocol lines to events: `MSG`->`msg`, `UNREAD`->`unread`, `USERLIST`->`users`, `PRESENCE`->`presence`, `STATS`->`stats`, `HIST...OK`->`history`, `SHUTDOWN`->`shutdown`, `OK`/`ERR`->`ok`/`err`, and every raw line in either direction -> `wire` (shown in the UI's Protocol tab). Right after login it sends `WATCH` and `USERS`. `GET /api/events` is a Server-Sent-Events stream (replayable by event id); other POSTs (`/api/send`, `/api/history`, `/api/delete`, `/api/users`, `/api/logout`) write one protocol line. A FIFO of pending command kinds matches each reply to the command that caused it, because the protocol answers commands in order. `index.html` is plain HTML/CSS/JS with no external libraries: a three-pane layout (conversations, chat with per-message delivery status, System inspector with live stats, protocol trace and server console). `/demo` serves `demo.html`, three embedded clients plus the server console.
 
 **Viva angle:** the gateway is just another client of the same protocol; the server cannot tell a browser tab from the CLI. That is why every rule (duplicate login, offline storage, shutdown broadcast) works unchanged.
 
@@ -399,7 +413,7 @@ Thread A (alice sends to bob)         Thread B (bob logs in)
 
 ## 5.5 Lock order, in detail
 
-`delivery_lock → table_lock → wlock`, never the reverse. If thread X held `table_lock` and wanted `delivery_lock` while thread Y held `delivery_lock` and wanted `table_lock`, they would deadlock. A fixed global order makes that impossible. The db and log mutexes are *leaf* locks: no other lock is requested while holding them.
+`delivery_lock → table_lock → outbox lock`, never the reverse. If thread X held `table_lock` and wanted `delivery_lock` while thread Y held `delivery_lock` and wanted `table_lock`, they would deadlock. A fixed global order makes that impossible. The db and log mutexes are *leaf* locks: no other lock is requested while holding them.
 
 <!-- pagebreak -->
 
@@ -411,29 +425,31 @@ Thread A (alice sends to bob)         Thread B (bob logs in)
 2. **How many clients can the server handle?** 64 simultaneous connections (`MAX_CLIENTS`); the brief requires 5. The 65th gets `ERR|Server full`.
 3. **How does the server notice Ctrl+C while blocked waiting for clients?** The main thread blocks in `poll()` on the listening socket *and* the wake pipe. The `SIGINT` handler writes a byte to the pipe, `poll()` returns.
 4. **Why not do the shutdown work inside the signal handler?** Only async-signal-safe functions may be called there (`malloc`, `printf`, `pthread_mutex_lock` are not). The handler only writes one byte.
-5. **How do you make blocked client threads exit at shutdown?** `shutdown(fd, SHUT_RDWR)` on each socket makes `recv()` return 0, so each thread falls out of its loop and calls `session_close`.
+5. **How do you make blocked client threads exit at shutdown?** `session_shutdown_all()` marks every outbox `closing`; each writer flushes the queued shutdown notice, then calls `shutdown(fd, SHUT_RDWR)`, which makes the reader's `read()` return 0, so it falls out of its loop and calls `session_close`, which joins the writer.
 6. **How do you know all threads are finished?** `session_wait_empty()` waits on a condition variable that `session_close()` signals when the last slot is freed.
 7. **What is the protocol and why text?** Lines with `|`-separated fields, see section 3 of the design document. Text is debuggable and needs no byte-order handling.
 8. **What if a message arrives in two TCP segments, or two messages in one?** `lr_read` buffers and splits on `\n`, tested with byte-by-byte writes.
 9. **How is a duplicate session prevented?** `session_login` checks all slots and claims the name inside one `table_lock` critical section.
 10. **What happens to messages for offline users?** Saved with `delivered = 0`; fetched and marked delivered at next login by `db_take_unread`; displayed as UNREAD.
-11. **What happens if the server crashes in the middle of saving?** Each save is appended and `fsync`ed before acknowledgement; a torn last line is ignored at start-up; earlier records are intact.
-12. **How does delete stay safe against a crash?** Write a complete new file, `fsync`, then atomic `rename`.
+11. **What happens if the server crashes in the middle of saving?** Each `INSERT` is a transaction; with WAL and `synchronous=FULL` SQLite `fsync`s before the call returns, and only then do we acknowledge. An unfinished transaction is rolled back on next start.
+12. **How does delete stay safe against a crash?** It is one SQL transaction: all rows go or none. (The flat-file backend writes a new file, `fsync`s, then atomically `rename`s.)
 13. **Where is each OS concept used?** Table in design document section 8.
 14. **Why does the client need two threads?** One blocks on the keyboard, the other on the network; without two, incoming messages would only appear after the user pressed Enter.
 15. **Why doesn't the client store anything?** Requirement; also avoids stale or divergent copies, the server is the single source of truth.
 16. **What does `MSG_NOSIGNAL` do?** Makes `send()` return `EPIPE` instead of delivering `SIGPIPE` when the peer has closed.
 17. **What is `SO_REUSEADDR` for?** Allows immediate restart despite TIME_WAIT sockets.
-18. **Why is the thread detached?** Nobody needs its return value; detached threads free their resources on exit without a `pthread_join`.
+18. **Why is the reader detached but the writer joined?** Nobody waits for the reader; it frees its own resources on exit. The writer *must* be joined: `session_close()` cannot close the fd or reuse the slot until the writer has stopped using them.
 19. **Why a condition variable for waiting, not a loop with `sleep`?** No polling delay, no wasted CPU; wakes exactly when the state changes.
 20. **How did you test for race conditions?** 32-thread login race ×20, 8×200 concurrent write test, login-vs-send race test, the ring stress test, and ThreadSanitizer over the whole suite.
 
 ## 6.2 Questions about synchronisation
 
 21. **Name every mutex and what it protects.** See design document 7.1.
-22. **State the lock order and why it prevents deadlock.** `delivery_lock → table_lock → wlock`; a global total order means no cycle of waiting threads can exist.
-23. **Why a per-session write lock in addition to the table lock?** A thread replying to its own client does not need the table lock; `wlock` prevents two threads' lines from interleaving on one socket.
-24. **Could `session_send_user` block the whole server?** Only if a socket's send buffer is full; `SO_SNDTIMEO` (3 s) bounds that.
+22. **State the lock order and why it prevents deadlock.** `delivery_lock → table_lock → outbox lock`; a global total order means no cycle of waiting threads can exist.
+23. **Why a writer thread per connection?** Only one thread ever writes to a socket, so lines can never interleave, and senders only enqueue. Before this change `SEND` wrote to the recipient's socket while holding the global `delivery_lock`, so one client that stopped reading could stall every sender and login for the 3 s send timeout.
+24. **Could `session_send_user` block the whole server?** No. It only enqueues. If the recipient's outbox is full the producer waits at most 2 s, then disconnects that client as a slow consumer.
+24b. **Which classic synchronisation problem is the outbox?** The bounded buffer (producer-consumer): one mutex, `not_empty` for the consumer, `not_full` for producers, always waited on in a `while` loop to handle spurious wake-ups.
+24c. **Why are the statistics counters not protected by a mutex?** They are C11 atomics: `atomic_fetch_add` is one indivisible hardware operation; the peak uses a compare-and-swap retry loop.
 25. **What is a check-then-act race? Give an example here.** Checking "name not online" and then claiming it in two steps; fixed by doing both under one lock in `session_login`.
 26. **Is it safe that the user list is read without a lock?** Yes: it is loaded before any thread exists and never modified afterwards.
 27. **Why do the db functions take a mutex when callers already hold `delivery_lock`?** `delivery_lock` only covers send-vs-login; history/delete calls from other threads do not hold it, so the store needs its own lock.
@@ -444,7 +460,7 @@ Thread A (alice sends to bob)         Thread B (bob logs in)
 
 **B. Add a new command `whoami` that replies with your user name.**
 1. `src/protocol.h`: add `#define CMD_WHOAMI "WHOAMI"`.
-2. `src/commands.c`: add `static void do_whoami(session_t *s) { reply(s, RSP_OK, "You are %s", s->name); }` and in `cmd_handle` add `else if (strcasecmp(buf, CMD_WHOAMI) == 0) do_whoami(s);`.
+2. `src/commands.c`: add `static int do_whoami(session_t *s, char *args) { (void)args; reply(s, RSP_OK, "You are %s", s->name); return CMD_CONTINUE; }` and one row `{ CMD_WHOAMI, do_whoami },` in the `COMMANDS[]` table.
 3. `client/cli.c`: in `cli_parse` add `else if (strcasecmp(cmd, "whoami") == 0) { snprintf(res->line, sizeof res->line, "%s", CMD_WHOAMI); res->kind = CLI_SEND; }` (after the `connected` check) and mention it in `cli_help_text`.
 4. Optionally add a check in `tests/test_commands.c` and rebuild with `make test`.
 
@@ -464,9 +480,9 @@ Thread A (alice sends to bob)         Thread B (bob logs in)
 
 | Member | Explain these functions and ideas |
 |---|---|
-| **Jofrey** | `main()` of the server (poll loop, signal pipe, shutdown sequence), `net_listen`, `lr_read`, every function in `session.c`, `client_thread`/`do_login`, lock order, race conditions and how each is prevented. |
-| **Ibrahim** | `db.h` contract, `db_sqlite.c` (schema, prepared statements, transactions, WAL durability) and the alternative `db_file.c` (log format, `fsync`, atomic rename), `users.c`, `commands.c` (`do_send` and the delivery-lock reasoning). |
-| **Krishang** | Protocol (`PROTOCOL.md`), `cli.c` (`cli_parse`, `cli_format`), `client.c` (two threads, handshake, disconnect paths and exit codes), the test suites and what each test proves. |
+| **Jofrey** | `main()` of the server (poll loop, signal pipe, shutdown sequence), `net_listen`, `lr_read`, every function in `session.c` (outbox producer/consumer, writer thread, slow-consumer policy, presence), `client_thread`/`do_login`, lock order, race conditions and how each is prevented. |
+| **Ibrahim** | `db.h` contract, `db_sqlite.c` (schema, prepared statements, transactions, WAL durability) and the alternative `db_file.c` (log format, `fsync`, atomic rename), `users.c`, `commands.c` (dispatch table, `do_send` and the delivery-lock reasoning), `stats.c` (atomics, compare-and-swap). |
+| **Krishang** | Protocol (`PROTOCOL.md`), `cli.c` (`cli_parse`, `cli_format`), `client.c` (two threads, handshake, disconnect paths and exit codes), the web gateway and UI (`web/`: event mapping, pending-reply FIFO, protocol inspector, demo page), the test suites and what each test proves. |
 
 Even so, be able to follow a message end to end across all modules (Part 3).
 
