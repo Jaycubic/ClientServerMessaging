@@ -70,7 +70,7 @@ int main(int argc, char **argv)
 {
     int port = DEFAULT_PORT;
     const char *users_file = "users.txt";
-    const char *data_file = "messages.dat";
+    const char *data_file = "messages.db";
 
     int opt;
     while ((opt = getopt(argc, argv, "p:u:d:h")) != -1) {

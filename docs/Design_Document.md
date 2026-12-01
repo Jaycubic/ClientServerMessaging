@@ -23,7 +23,7 @@ Every requirement of the assignment brief is mapped to the code that implements 
 |---|---|---|---|
 | R1 | Server handles at least 5 concurrent clients | `server.c` accept loop + thread per client; `MAX_CLIENTS = 64` | `test_five_plus_concurrent_clients`, `test_six_real_clients_chat_concurrently`, ring stress test |
 | R2 | Server maintains sessions, queues and communication between clients | `session.c`, `commands.c` | `test_live_delivery`, `test_session` unit tests |
-| R3 | Server-side database for storage, retrieval, deletion | `db_file.c` (flat file) behind `db.h` | `test_db` (56 checks), `test_messages_persist_across_server_restart` |
+| R3 | Server-side database for storage, retrieval, deletion | `db_sqlite.c` (SQLite) behind `db.h` | `test_db_sqlite`, `test_db_file`, `test_messages_persist_across_server_restart` |
 | R4 | Valid-user list (file based) | `users.c`, `users.txt` | `test_invalid_user_rejected_and_connection_closed` |
 | R5 | Cleanup and client notification at shutdown | `server.c` shutdown sequence | `test_sigint_broadcast_and_clean_exit`, `test_shutdown_under_load` |
 | R6 | Client CLI: list online users, send, receive, retrieve, delete | `cli.c`, `client.c` | `test_cli` (81 checks), `e2e_client.py` |
@@ -84,7 +84,8 @@ The brief forbids client-to-client connections. This also solves real problems: 
 | `src/session.c/.h` | **Threading/shared state:** session table, login, targeted send, broadcast, shutdown helpers, locks |
 | `src/client_handler.c/.h` | **Per-connection thread:** login handshake, then command loop |
 | `src/commands.c/.h` | **Command handling:** SEND, GETMSGS, DELMSGS, USERS, QUIT |
-| `src/db.h`, `src/db_file.c` | **Database:** storage interface and its persistent flat-file implementation |
+| `src/db.h`, `src/db_sqlite.c` | **Database:** storage interface and its SQLite implementation (SQLite is vendored in `third_party/sqlite/`); `src/db_file.c` is the alternative flat-file backend (`make DB=file`) |
+| `web/gateway.py`, `web/index.html` | **Web UI:** browser front end plus a stdlib-only gateway that opens one TCP connection per user to the server (section 14) |
 | `src/users.c/.h` | Valid-user list and username syntax check |
 | `src/log.c/.h` | Thread-safe console event log |
 | `src/protocol.h` | Shared constants and message kinds |
@@ -241,37 +242,38 @@ The client never opens a file for messages; everything shown comes from the serv
 
 ### 6.1 Interface
 
-`db.h` defines the contract: `db_init`, `db_close`, `db_save`, `db_take_unread`, `db_history`, `db_delete`, `db_free`. The server code depends only on this header, so the implementation can be replaced (for example by SQLite) without touching the server. Passing `NULL` to `db_init()` gives a memory-only store, used by unit tests.
+`db.h` defines the contract: `db_init`, `db_close`, `db_save`, `db_take_unread`, `db_history`, `db_delete`, `db_free`. The server code depends only on this header, so the implementation can be replaced (SQLite today, flat file alternative) without touching the server. Passing `NULL` to `db_init()` gives a memory-only store, used by unit tests.
 
-### 6.2 Data structures and file format
+### 6.2 Storage design: SQLite
 
-![Figure 7: Data structures and on-disk format](images/datastructures.png)
-
-The working set is a growable array of `rec_t {id, from, to, ts, text, delivered}`. The file `messages.dat` is an **append-only text log**:
+The default backend (`src/db_sqlite.c`) keeps all messages in one SQLite table in the file `messages.db` (created with mode 0600, owner only):
 
 ```
-M <TAB> id <TAB> unix-time <TAB> delivered <TAB> from <TAB> to <TAB> escaped-text
-V <TAB> id                                  (message id now delivered)
+messages(id INTEGER PRIMARY KEY AUTOINCREMENT,
+         sender TEXT, recipient TEXT, ts INTEGER, text TEXT, delivered INTEGER)
+INDEX idx_unread (recipient, delivered)      INDEX idx_pair (sender, recipient)
 ```
 
-Text is escaped (`\` → `\\`, newline → `\n`, tab → `\t`, CR → `\r`) so a record never spans two lines. The file is created with mode 0600 (owner only).
+`db_save` is an `INSERT`; `db_take_unread` runs `SELECT ... WHERE recipient=? AND delivered=0` and the `UPDATE ... SET delivered=1` inside one `BEGIN IMMEDIATE` transaction; `db_history` selects both directions of a pair ordered by `id`; `db_delete` is a `DELETE` on both directions. All statements are prepared with bound parameters, so message text can never be interpreted as SQL.
 
-### 6.3 Why a flat file and not SQLite
+The SQLite amalgamation (`sqlite3.c`, public domain) is vendored in `third_party/sqlite/`, so the project still builds with just `gcc` and `make`. The earlier flat-file implementation (`src/db_file.c`, an append-only log with `fsync` and atomic `rename()`) is kept behind the same `db.h` interface and can be selected with `make DB=file`; it is still unit tested (`test_db_file`).
 
-The brief allows either. A flat file was chosen because it needs no external library or package installation (the shared account cannot install packages), it makes the OS concepts explicit (`open`, `write`, `fsync`, `rename`, atomicity, crash recovery) which is the point of an OS course, and it is small enough to explain completely in a viva. The interface in `db.h` keeps the SQLite option open.
+### 6.3 Why SQLite (and why it is still lightweight)
+
+The brief allows SQLite or flat files. SQLite is a single embedded library in one C file: no database server, no network, no configuration, one data file. Compared with a hand-written file format it gives real transactions, indexes, crash recovery and a store that can be inspected with `sqlite3 messages.db`. PostgreSQL was rejected as overkill: it is a separate server process that would need administration for a project this size.
 
 ### 6.4 Durability and crash safety
 
 | Operation | Mechanism | Guarantee |
 |---|---|---|
-| Save message | append one line, `fflush` + `fsync`, **then** acknowledge | An acknowledged message survives a crash or power loss |
-| Mark delivered | append `V` line + `fsync` | If lost, worst case is a re-delivery after restart (at-least-once), never a lost message |
-| Delete history | write the surviving records to `messages.dat.tmp`, `fsync`, `rename()` over the old file | `rename()` is atomic: after a crash the file is entirely old or entirely new, never half-deleted |
-| Start-up | replay the log, skip malformed lines and a torn last line, then compact (rewrite) | A crash in the middle of an append loses at most the unfinished line, which was never acknowledged |
+| Save message | `INSERT` committed with `journal_mode=WAL`, `synchronous=FULL` (SQLite `fsync`s the log), **then** acknowledge | An acknowledged message survives a crash or power loss |
+| Mark delivered | `UPDATE` in the same transaction as the `SELECT` of unread messages | Atomic: either the messages are fetched *and* marked delivered, or neither |
+| Delete history | one `DELETE` statement (a transaction) | All-or-nothing, rolled back by SQLite's journal after a crash |
+| Start-up | `CREATE TABLE IF NOT EXISTS`; SQLite replays or discards its WAL automatically | A crash mid-write loses at most the unfinished transaction, which was never acknowledged |
 
 ### 6.5 Concurrency in the store
 
-One mutex protects the in-memory array, the id counter and the file handle. Every public function holds it for its whole duration. This serialises saves, which is acceptable at this scale and makes the module obviously race-free (verified by the 8-writer test and ThreadSanitizer).
+One mutex protects the single SQLite connection. Every public function holds it for its whole duration. This serialises saves, which is acceptable at this scale and makes the module obviously race-free (verified by the 8-writer test and ThreadSanitizer).
 
 ## 7. Concurrency design
 
@@ -284,7 +286,7 @@ One mutex protects the in-memory array, the id counter and the file handle. Ever
 | Session table (state, name, fd, count) | `table_lock` | all client threads, main thread |
 | Bytes written to one client socket | per-session `wlock` | a thread replying to its own client, other threads pushing `MSG`/broadcast |
 | "is X online + store" vs "login + fetch unread" | `delivery_lock` | `do_send()`, `do_login()` |
-| Message array, next id, log file | db mutex (in `db_file.c`) | every `db_*` call |
+| SQLite connection | db mutex (in `db_sqlite.c`) | every `db_*` call |
 | Console log output | `log_lock` | every thread |
 | Valid-user list | none (read-only after start-up) | login, send, getmessages |
 | "Table is empty" | `table_empty` condition variable | shutdown wait |
@@ -388,7 +390,25 @@ make asan      # everything under AddressSanitizer + UBSan
 | Member | Modules |
 |---|---|
 | **Jofrey** | Server core and concurrency: `server.c`, `net.c`, `session.c`, `client_handler.c`; concurrency and shutdown design (sections 4, 7) |
-| **Ibrahim** | Storage and message logic: `db.h`, `db_file.c`, `users.c`, `commands.c`; storage design (section 6) |
+| **Ibrahim** | Storage and message logic: `db.h`, `db_sqlite.c`, `users.c`, `commands.c`; storage design (section 6) |
 | **Krishang** | Client, protocol and testing: `client/`, `protocol.h`, `docs/PROTOCOL.md`, test suites; client design and testing (sections 3, 5, 10) |
 
 Every member is expected to be able to explain **all** modules; `docs/DOCUMENTATION.md` contains a function-by-function walkthrough, a decision log and a viva question bank for that purpose.
+
+## 14. Web user interface ("Relay")
+
+The CLI client satisfies the brief; to make the project feel like a live product we added a browser UI. A browser cannot open raw TCP sockets, so `web/gateway.py` (Python standard library only) bridges it:
+
+```
+browser  --HTTP + Server-Sent Events-->  gateway.py  --TCP, one connection per user-->  C server
+```
+
+Design points:
+
+- **The C server stays the single authority.** Each logged-in browser tab gets its *own* TCP connection and speaks the normal line protocol (`CONNECT`, `SEND`, `GETMSGS`...). Duplicate-login rejection, unknown-user errors, offline storage, unread-at-login and the shutdown broadcast therefore behave exactly as for the CLI. The gateway keeps no message data.
+- **Real time via Server-Sent Events.** A reader thread per session turns protocol lines (`MSG`, `UNREAD`, `HIST`, `USERLIST`, `SHUTDOWN`) into JSON events and pushes them down an SSE stream; the browser sends commands with small POST requests.
+- **UI features:** sign-in by picking a valid user, contact list with live online/offline dots (refreshed with `USERS`), unread badges, chat bubbles with timestamps, history loaded from the server, delete conversation, "Server shutting down..." banner, dark/light theme, mobile layout, and an optional live **server console** panel (`--spawn` starts the server from the gateway and streams its log).
+- **Safety:** message text is rendered with `textContent` (never as HTML), line breaks and `|` are stripped before they reach the protocol, request bodies are size-limited, the gateway binds to 127.0.0.1 unless told otherwise.
+- **Tests:** `tests/web_gateway.py` starts a real server and gateway and checks login rules, live delivery, history, delete, offline/unread and error paths.
+
+Run it: `python3 web/gateway.py --spawn` then open `http://127.0.0.1:8080`.

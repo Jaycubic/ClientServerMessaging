@@ -2,3 +2,5 @@ build/
 messages.dat*
 messages.db
 *.o
+messages.db*
+*.sqlite*

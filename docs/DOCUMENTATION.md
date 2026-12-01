@@ -19,7 +19,7 @@ make                          # builds build/server and build/client
 ./build/client                # terminal 2, 3, ...: start clients
 ```
 
-Server options: `-p <port>` (default 5555; 0 = pick a free port), `-u <file>` valid users (default `users.txt`), `-d <file>` message store (default `messages.dat`). Stop the server with **Ctrl+C**, or type `shutdown` in its terminal (`users` lists who is online).
+Server options: `-p <port>` (default 5555; 0 = pick a free port), `-u <file>` valid users (default `users.txt`), `-d <file>` message store (default `messages.db`). Stop the server with **Ctrl+C**, or type `shutdown` in its terminal (`users` lists who is online).
 
 Client: `./build/client [-p port]`, or `./build/client <server-ip> <user>` to connect immediately.
 
@@ -114,7 +114,9 @@ Created by `scripts/setup_csit203_user.sh` (run once by the administrator with s
 | `src/client_handler.c`, `.h` | The function each server thread runs: login, then command loop. |
 | `src/commands.c`, `.h` | What each protocol command does on the server. |
 | `src/db.h` | The storage interface (what the server needs from a database). |
-| `src/db_file.c` | The persistent implementation of `db.h` (append-only log file). |
+| `src/db_sqlite.c` | The default implementation of `db.h` (SQLite, file `messages.db`). SQLite itself is vendored in `third_party/sqlite/`. |
+| `src/db_file.c` | Alternative flat-file implementation of `db.h` (`make DB=file`). |
+| `web/gateway.py`, `web/index.html` | The browser UI ("Relay") and its HTTP/SSE-to-TCP bridge. |
 | `src/users.c`, `.h` | Loads `users.txt`; checks names. |
 | `src/log.c`, `.h` | `log_event()`: timestamped, thread-safe console output. |
 | `src/server.c` | `main()` of the server. |
@@ -139,7 +141,7 @@ The best way to understand the code is to follow what happens when alice types `
 5. Alice is already logged in, so `client_thread` calls **`cmd_handle(s, "SEND|bob|hi")`** (`commands.c`). It splits at the first `|` into command `SEND` and args `bob|hi` and calls **`do_send()`**.
 6. `do_send()` splits args into `to="bob"`, `text="hi"` and validates: `check_user_arg` (well-formed and in `users.txt`), not alice herself, text not empty, text ≤ 1024.
 7. It takes **`session_delivery_lock()`**, builds the push line `MSG|alice|hi`, and calls **`session_send_user("bob", ...)`** (`session.c`). That takes `table_lock`, finds bob's slot (`SLOT_LOGGED_IN` with matching name), takes bob's `wlock`, writes the line to bob's socket and unlocks. Returns 0 if bob is online and the write worked, otherwise -1.
-8. `do_send()` calls **`db_save(alice, bob, "hi", delivered)`** (`db_file.c`): under the db mutex it fills a `rec_t`, appends a line to `messages.dat`, `fsync`s, and only then counts the record. Then it releases the delivery lock.
+8. `do_send()` calls **`db_save(alice, bob, "hi", delivered)`** (`db_file.c`): under the db mutex it fills a `rec_t`, appends a line to `messages.db`, `fsync`s, and only then counts the record. Then it releases the delivery lock.
 9. `do_send()` replies to alice via **`reply()` → `session_send()`**: `OK|Delivered to bob` (or `OK|bob is offline, message stored`) and logs `alice -> bob: message (delivered)` on the server console.
 10. **Bob's client receiver thread** is blocked in `lr_read()`. It gets `MSG|alice|hi`, calls **`cli_format()`** which produces `Message from alice: hi`, and **`ui_print()`** prints it (clearing and redrawing the prompt on a terminal).
 11. **Alice's client receiver thread** receives `OK|Delivered to bob`, formats it as `Delivered to bob`, prints it.
@@ -248,6 +250,25 @@ Any failure returns -1 and the caller closes the connection. *Why hold the deliv
 
 **`void log_event(const char *fmt, ...)`** formats a `[HH:MM:SS]` prefix with `localtime_r` (the re-entrant version, safe in threads), prints the message under `log_lock` and flushes. *Why the lock:* two threads printing at once would otherwise interleave characters within a line. **`log_set_quiet()`** silences output in unit tests.
 
+## 4.8a `db_sqlite.c` (default storage implementation)
+
+One table `messages(id, sender, recipient, ts, text, delivered)` with two indexes. One connection guarded by one mutex. Functions:
+
+- `db_init(path)`: opens (or creates, mode 0600) the SQLite file, sets `journal_mode=WAL` and `synchronous=FULL`, creates the table if missing. `NULL` means an in-memory database (unit tests). Calling it again closes the old handle and starts afresh.
+- `db_save`: prepared `INSERT` with bound parameters (no SQL injection possible); rejects text longer than `MAX_TEXT`.
+- `db_take_unread`: inside `BEGIN IMMEDIATE ... COMMIT`, selects the user's undelivered messages oldest-first and marks them delivered, so they are delivered exactly once.
+- `db_history`: both directions of a pair, ordered by `id`.
+- `db_delete`: `DELETE` of both directions; returns `sqlite3_changes()`.
+- `collect()`: shared helper that turns a `SELECT` into a malloc'd `db_msg_t` array.
+
+**Viva angle:** why WAL + `synchronous=FULL`? (durability: the commit is `fsync`ed before the server acknowledges the message). Why one mutex when SQLite is thread safe? (simplicity; the lock order treats it as a leaf lock). Why a vendored amalgamation? (no package install needed; `gcc` + `make` only).
+
+## 4.8b Web UI (`web/gateway.py`, `web/index.html`)
+
+`gateway.py` is a stdlib `ThreadingHTTPServer`. `POST /api/login` opens a TCP connection to the C server and sends `CONNECT|user`; on `OK` it creates a `Session` (random id) with a reader thread that converts protocol lines to events: `MSG`->`msg`, `UNREAD`->`unread`, `USERLIST`->`users`, `HIST...OK`->`history`, `SHUTDOWN`->`shutdown`, `OK`/`ERR`->`ok`/`err`. `GET /api/events` is a Server-Sent-Events stream (replayable by event id); other POSTs (`/api/send`, `/api/history`, `/api/delete`, `/api/users`, `/api/logout`) write one protocol line. A FIFO of pending command kinds matches each reply to the command that caused it, because the protocol answers commands in order. `index.html` is plain HTML/CSS/JS with no external libraries.
+
+**Viva angle:** the gateway is just another client of the same protocol; the server cannot tell a browser tab from the CLI. That is why every rule (duplicate login, offline storage, shutdown broadcast) works unchanged.
+
 ## 4.8 `db_file.c` (storage implementation of `db.h`)
 
 State: `recs[]` (array), `nrecs`, `caprecs`, `next_id`, `file_path`, `logf` (append handle), one `lock`.
@@ -338,7 +359,7 @@ Globals: `sock_fd`, `reader` (the line reader), `recv_thread`, `wake_pipe` (rece
 | **Fixed 64-slot table** | linked list / hash map | No allocation, no leaks, trivial lookups at this size, natural capacity limit. |
 | **Slot at accept time** | slot after login | Shutdown can reach not-yet-logged-in connections; a half-open connection still counts against capacity. |
 | **Drop the connection on any login failure** | let the client retry on the same connection | Smaller state machine, nothing for an unauthenticated peer to probe. Our client lets the user retry `connect` (it reconnects). |
-| **Flat-file storage behind `db.h`** | SQLite | No dependency (the shared account cannot install packages), shows `fsync`/`rename`/recovery explicitly, easy to explain; interface allows swapping. |
+| **SQLite behind `db.h`** (flat file kept as alternative) | Flat file / PostgreSQL | No dependency (the shared account cannot install packages), shows `fsync`/`rename`/recovery explicitly, easy to explain; interface allows swapping. |
 | **Append-only log + atomic rewrite on delete** | in-place edit; one file per user pair | Append is fast and crash-safe; `rename` is atomic; in-place edits can leave half-written files. |
 | **Acknowledge after `fsync`** | acknowledge immediately | A message the user was told is "stored" must survive a crash. Cost: a disk sync per message, acceptable here. |
 | **Memory-only mode (`db_init(NULL)`)** | mock objects | Lets unit tests run without touching the disk while using the real code. |
@@ -444,7 +465,7 @@ Thread A (alice sends to bob)         Thread B (bob logs in)
 | Member | Explain these functions and ideas |
 |---|---|
 | **Jofrey** | `main()` of the server (poll loop, signal pipe, shutdown sequence), `net_listen`, `lr_read`, every function in `session.c`, `client_thread`/`do_login`, lock order, race conditions and how each is prevented. |
-| **Ibrahim** | `db.h` contract, `db_file.c` (log format, `fsync`, atomic rename, replay/recovery, escaping), `users.c`, `commands.c` (`do_send` and the delivery-lock reasoning). |
+| **Ibrahim** | `db.h` contract, `db_sqlite.c` (schema, prepared statements, transactions, WAL durability) and the alternative `db_file.c` (log format, `fsync`, atomic rename), `users.c`, `commands.c` (`do_send` and the delivery-lock reasoning). |
 | **Krishang** | Protocol (`PROTOCOL.md`), `cli.c` (`cli_parse`, `cli_format`), `client.c` (two threads, handshake, disconnect paths and exit codes), the test suites and what each test proves. |
 
 Even so, be able to follow a message end to end across all modules (Part 3).
@@ -455,7 +476,7 @@ Even so, be able to follow a message end to end across all modules (Part 3).
 |---|---|
 | `bind: Address already in use` | Another server (maybe a teammate's on the shared account) uses the port: choose `-p <other>`. |
 | Client: `cannot connect` | Server not running, wrong IP/port, firewall. Check with `nc -vz <ip> <port>`. |
-| Messages from earlier runs appear | The store persists in `messages.dat`; delete the file (with the server stopped) for a clean slate or use `-d /tmp/x.dat`. |
+| Messages from earlier runs appear | The store persists in `messages.db`; delete the file (with the server stopped) for a clean slate or use `-d /tmp/x.dat`. |
 | `cannot read user list` | Run the server from the project directory or pass `-u /path/users.txt`. |
 | A user cannot log in | Name must be in `users.txt` (add it, restart the server). |
 | Build error about warnings | The Makefile uses `-Werror`; fix the warning (it usually points to a real bug). |

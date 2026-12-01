@@ -26,7 +26,7 @@ class Server:
         self._tmp = None
         if data is None:
             self._tmp = tempfile.TemporaryDirectory()
-            data = os.path.join(self._tmp.name, "messages.dat")
+            data = os.path.join(self._tmp.name, "messages.db")
         self.data = data
         self.proc = subprocess.Popen(
             [SERVER, "-p", "0", "-u", USERS, "-d", data], cwd=ROOT,

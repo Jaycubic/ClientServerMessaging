@@ -2,12 +2,12 @@
 
 OS group project (C, Linux): a multi-threaded messaging server and a CLI client
 demonstrating processes, threads, mutex synchronisation, socket IPC,
-`poll()` I/O multiplexing, persistent storage and signal handling.
+`poll()` I/O multiplexing, SQLite persistent storage, signal handling and a browser UI.
 
 | Member | Part |
 |---|---|
 | Jofrey | Server core & concurrency (`server.c`, `net.c`, `session.c`, `client_handler.c`) |
-| Ibrahim | Storage & message logic (`db.h`, `db_file.c`, `users.c`, `commands.c`) |
+| Ibrahim | Storage & message logic (`db.h`, `db_sqlite.c`, `users.c`, `commands.c`) |
 | Krishang | Client, protocol & tests (`client/`, `docs/PROTOCOL.md`, `tests/`) |
 
 ## Quick start
@@ -27,10 +27,21 @@ make                          # builds build/server and build/client (gcc, make 
 Valid users are listed in `users.txt`. Stop the server with Ctrl+C (all clients are
 told "Server shutting down..." and exit cleanly).
 
+## Web UI (optional, "Relay")
+
+```bash
+python3 web/gateway.py --spawn          # starts the C server + the web UI
+# open http://127.0.0.1:8080   (use --host 0.0.0.0 to allow other machines)
+```
+
+Browser tabs log in as different users and chat live; messages are stored in SQLite
+(`messages.db`). The gateway needs only Python 3 (no packages) and talks to the
+server over the same TCP protocol as the CLI.
+
 ## Tests
 
 ```bash
-make test     # 326 C unit checks + 47 end-to-end tests (real server and real clients)
+make test     # C unit checks + end-to-end tests (CLI) + web gateway tests (real server and real clients)
 make tsan     # everything under ThreadSanitizer
 make asan     # everything under AddressSanitizer + UBSan
 ```

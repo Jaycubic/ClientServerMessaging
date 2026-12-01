@@ -273,7 +273,7 @@ class TestServerLifecycle(Base):
 
     def test_messages_persist_across_server_restart(self):
         d = tempfile.TemporaryDirectory()
-        data = os.path.join(d.name, "persist.dat")
+        data = os.path.join(d.name, "persist.db")
         self.server.kill()
         s1 = Server(data=data)
         a = ClientProc(s1.port); self.clients.append(a)

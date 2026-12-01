@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay - Live Messaging</title>
+<style>
+:root{
+  --bg:#0f1420;--panel:#171e2e;--panel2:#1d2539;--line:#2a3550;--text:#e8ecf6;--mute:#8d99b5;
+  --accent:#5b8cff;--accent2:#7c5cff;--me:#3b64e0;--them:#252f47;--ok:#34d399;--bad:#f87171;--warn:#fbbf24;
+}
+@media (prefers-color-scheme:light){:root{
+  --bg:#eef1f8;--panel:#fff;--panel2:#f4f6fb;--line:#dde3f0;--text:#1b2237;--mute:#667391;
+  --me:#4a74f0;--them:#e9edf7;}}
+:root[data-theme=dark]{--bg:#0f1420;--panel:#171e2e;--panel2:#1d2539;--line:#2a3550;--text:#e8ecf6;--mute:#8d99b5;--me:#3b64e0;--them:#252f47}
+:root[data-theme=light]{--bg:#eef1f8;--panel:#fff;--panel2:#f4f6fb;--line:#dde3f0;--text:#1b2237;--mute:#667391;--me:#4a74f0;--them:#e9edf7}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+button{font:inherit;color:inherit;cursor:pointer}
+.hidden{display:none!important}
+
+/* login */
+#login{min-height:100%;display:grid;place-items:center;padding:16px;
+  background:radial-gradient(900px 500px at 15% 0,rgba(91,140,255,.18),transparent),radial-gradient(800px 500px at 100% 100%,rgba(124,92,255,.16),transparent)}
+.card{width:min(460px,100%);background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:28px;box-shadow:0 20px 60px rgba(0,0,0,.25)}
+.logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:22px;letter-spacing:.2px}
+.logo i{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;color:#fff;font-style:normal}
+.sub{color:var(--mute);margin:6px 0 20px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 4px}
+.chip{border:1px solid var(--line);background:var(--panel2);padding:7px 12px;border-radius:999px;font-size:14px}
+.chip:hover,.chip.sel{border-color:var(--accent);background:rgba(91,140,255,.15)}
+.chip:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type=text]{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:12px 14px;border-radius:12px;font:inherit}
+.primary{width:100%;margin-top:14px;padding:12px;border:0;border-radius:12px;color:#fff;font-weight:600;background:linear-gradient(135deg,var(--accent),var(--accent2))}
+.primary:disabled{opacity:.5;cursor:default}
+.err{color:var(--bad);min-height:1.3em;margin-top:10px;font-size:14px}
+
+/* app */
+#app{height:100%;display:grid;grid-template-columns:300px 1fr;grid-template-rows:100%}
+aside{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.me{display:flex;align-items:center;gap:10px;padding:14px;border-bottom:1px solid var(--line)}
+.av{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;font-weight:700;color:#fff;flex:none;position:relative}
+.dot{position:absolute;right:-1px;bottom:-1px;width:11px;height:11px;border-radius:50%;background:#64708d;border:2px solid var(--panel)}
+.dot.on{background:var(--ok)}
+.me b{display:block}.me small{color:var(--mute)}
+.iconbtn{margin-left:auto;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:13px}
+.search{padding:10px 12px}
+.list{overflow:auto;flex:1;padding:4px 8px 12px}
+.row{display:flex;align-items:center;gap:10px;padding:9px 8px;border-radius:12px;width:100%;background:none;border:0;text-align:left}
+.row:hover{background:var(--panel2)}.row.act{background:rgba(91,140,255,.16)}
+.row .mid{min-width:0;flex:1}.row .nm{font-weight:600}
+.row .pv{color:var(--mute);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{background:var(--accent);color:#fff;border-radius:999px;font-size:12px;padding:1px 8px;font-weight:700}
+.sect{color:var(--mute);font-size:12px;text-transform:uppercase;letter-spacing:.08em;padding:10px 8px 4px}
+
+main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.top{display:flex;align-items:center;gap:12px;padding:12px 18px;background:var(--panel);border-bottom:1px solid var(--line)}
+.top .t{font-weight:700}.top .s{color:var(--mute);font-size:13px}
+.top .sp{flex:1}
+.back{display:none}
+.banner{padding:9px 18px;font-size:14px}
+.banner.warn{background:rgba(251,191,36,.15);color:var(--warn)}
+.banner.bad{background:rgba(248,113,113,.15);color:var(--bad)}
+.banner.info{background:rgba(91,140,255,.14)}
+#msgs{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:6px}
+.empty{margin:auto;text-align:center;color:var(--mute)}
+.b{max-width:min(620px,78%);padding:8px 13px;border-radius:16px;word-wrap:break-word;overflow-wrap:anywhere;white-space:pre-wrap;animation:pop .18s ease-out}
+.b.me{align-self:flex-end;background:var(--me);color:#fff;border-bottom-right-radius:5px}
+.b.them{align-self:flex-start;background:var(--them);border-bottom-left-radius:5px}
+.b time{display:block;font-size:11px;opacity:.65;margin-top:2px}
+.day{align-self:center;color:var(--mute);font-size:12px;margin:8px 0}
+@keyframes pop{from{transform:translateY(6px);opacity:0}to{transform:none;opacity:1}}
+@media (prefers-reduced-motion:reduce){.b{animation:none}}
+form.compose{display:flex;gap:10px;padding:12px 18px;background:var(--panel);border-top:1px solid var(--line)}
+form.compose input{flex:1}
+form.compose button{padding:0 20px;border:0;border-radius:12px;color:#fff;font-weight:600;background:linear-gradient(135deg,var(--accent),var(--accent2))}
+form.compose button:disabled{opacity:.45}
+
+/* server console */
+#console{background:#0a0e17;color:#b6f3c7;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;height:190px;overflow:auto;padding:10px 14px;border-top:1px solid var(--line);white-space:pre-wrap}
+#console .l{opacity:.95}
+.toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.35);z-index:9}
+.toast.bad{border-color:var(--bad)}
+
+@media(max-width:760px){
+  #app{grid-template-columns:1fr}
+  aside{position:absolute;inset:0;z-index:5}
+  #app.chat aside{display:none}
+  .back{display:inline-block}
+}
+</style>
+</head>
+<body>
+
+<section id="login">
+  <div class="card">
+    <div class="logo"><i aria-hidden="true">R</i> Relay</div>
+    <p class="sub">Live multi-user messaging on a C server with threads, sockets and SQLite.</p>
+    <label for="uname" class="s">Sign in as</label>
+    <div class="chips" id="chips" role="group" aria-label="Valid users"></div>
+    <input id="uname" type="text" placeholder="or type a username" autocomplete="off" maxlength="32">
+    <button class="primary" id="go">Connect</button>
+    <div class="err" id="lerr" role="alert"></div>
+  </div>
+</section>
+
+<div id="app" class="hidden">
+  <aside>
+    <div class="me">
+      <div class="av" id="meav"><span class="dot on"></span></div>
+      <div><b id="mename"></b><small id="mestat">online</small></div>
+      <button class="iconbtn" id="logout" title="Disconnect (shutdown)">Leave</button>
+    </div>
+    <div class="search"><input id="find" type="text" placeholder="Search people" autocomplete="off"></div>
+    <div class="list" id="list"></div>
+  </aside>
+  <main>
+    <div class="top">
+      <button class="iconbtn back" id="back" aria-label="Back to people">&larr;</button>
+      <div class="av" id="peerav"></div>
+      <div><div class="t" id="peername">Pick someone to chat with</div><div class="s" id="peerstat"></div></div>
+      <div class="sp"></div>
+      <button class="iconbtn" id="del" disabled title="Delete this conversation from the server">Delete chat</button>
+      <button class="iconbtn" id="cbtn" title="Show the server's live console" hidden>Console</button>
+      <button class="iconbtn" id="theme" title="Toggle theme" aria-label="Toggle theme">&#9680;</button>
+    </div>
+    <div id="banner"></div>
+    <div id="msgs"><div class="empty">Select a person on the left.<br>Messages go through the server and are stored in SQLite.</div></div>
+    <div id="console" class="hidden" aria-label="Server console"></div>
+    <form class="compose" id="form" autocomplete="off">
+      <input id="text" type="text" placeholder="Type a message" maxlength="1000" disabled>
+      <button id="send" disabled>Send</button>
+    </form>
+  </main>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const COLORS = ["#5b8cff","#7c5cff","#e0569a","#e08a3b","#2fb98c","#c9a227","#3aa0d6","#b25cd6"];
+const colorOf = n => COLORS[[...n].reduce((a,c)=>a+c.charCodeAt(0),0) % COLORS.length];
+const S = {sid:null, me:null, users:[], online:new Set(), conv:{}, unread:{}, peer:null, es:null, closed:false};
+
+function toast(msg, bad){
+  const t = document.createElement("div"); t.className = "toast" + (bad ? " bad" : ""); t.textContent = msg;
+  document.body.appendChild(t); setTimeout(() => t.remove(), 3200);
+}
+async function api(path, body){
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(Object.assign({sid:S.sid}, body||{}))});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "request failed");
+  return j;
+}
+function avatar(el, name, online){
+  el.style.background = colorOf(name); el.textContent = name[0].toUpperCase();
+  const d = document.createElement("span"); d.className = "dot" + (online ? " on" : ""); el.appendChild(d);
+}
+const fmtT = ts => new Date(ts*1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+const fmtD = ts => new Date(ts*1000).toLocaleDateString([], {weekday:"short", month:"short", day:"numeric"});
+
+/* ---------- login ---------- */
+async function boot(){
+  try {
+    const c = await (await fetch("/api/config")).json();
+    S.users = c.users;
+    if (c.spawned) $("cbtn").hidden = false;
+    for (const u of c.users){
+      const b = document.createElement("button"); b.type = "button"; b.className = "chip"; b.textContent = u;
+      b.onclick = () => { $("uname").value = u; document.querySelectorAll(".chip").forEach(x => x.classList.toggle("sel", x === b)); $("uname").focus(); };
+      $("chips").appendChild(b);
+    }
+  } catch(e){ $("lerr").textContent = "Cannot load config"; }
+  try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch(e){}
+}
+async function doLogin(){
+  const user = $("uname").value.trim(); if (!user) return;
+  $("go").disabled = true; $("lerr").textContent = "";
+  try {
+    const r = await (await fetch("/api/login", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({user})})).json();
+    if (r.error) throw new Error(r.error);
+    S.sid = r.sid; S.me = r.user; startApp();
+  } catch(e){ $("lerr").textContent = e.message; }
+  $("go").disabled = false;
+}
+$("go").onclick = doLogin;
+$("uname").addEventListener("keydown", e => { if (e.key === "Enter") doLogin(); });
+
+/* ---------- app ---------- */
+function startApp(){
+  $("login").classList.add("hidden"); $("app").classList.remove("hidden");
+  $("mename").textContent = S.me; avatar($("meav"), S.me, true);
+  renderList();
+  S.es = new EventSource("/api/events?sid=" + encodeURIComponent(S.sid));
+  S.es.onmessage = e => handle(JSON.parse(e.data));
+  S.es.onerror = () => { if (!S.closed) lost("Connection to the gateway was lost."); };
+  poll();
+}
+function poll(){ if (!S.closed) { api("/api/users").catch(()=>{}); setTimeout(poll, 3000); } }
+
+function lost(text){
+  S.closed = true; if (S.es) S.es.close();
+  $("banner").innerHTML = ""; const b = document.createElement("div"); b.className = "banner bad";
+  b.textContent = text + " Reload the page to sign in again."; $("banner").appendChild(b);
+  $("text").disabled = $("send").disabled = $("del").disabled = true; $("mestat").textContent = "offline";
+}
+
+function handle(ev){
+  switch (ev.type){
+  case "welcome": {
+    const m = /\((\d+) unread\)/.exec(ev.text); const n = m ? +m[1] : 0;
+    if (n) banner("info", "You have " + n + " unread message" + (n>1?"s":"") + " from while you were away.");
+    break; }
+  case "unread": add(ev.from, {from:ev.from, to:S.me, ts:ev.ts, text:ev.text}); S.unread[ev.from] = (S.unread[ev.from]||0) + 1; renderList(); break;
+  case "msg": {
+    const ts = ev.ts; add(ev.from, {from:ev.from, to:S.me, ts, text:ev.text});
+    if (S.peer === ev.from) draw(); else S.unread[ev.from] = (S.unread[ev.from]||0) + 1;
+    if (document.hidden) { document.title = "(!) Relay - " + ev.from; }
+    renderList(); break; }
+  case "users": S.online = new Set(ev.online); renderList(); peerHead(); break;
+  case "history": if (S.peer) { S.conv[S.peer] = ev.messages.map(m => ({from:m.from, to:m.to, ts:m.ts, text:m.text})); draw(); renderList(); } break;
+  case "ok":
+    if (ev.cmd === "send") { /* confirmed */ $("text").focus(); }
+    if (ev.cmd === "del") { S.conv[S.peer] = []; draw(); renderList(); toast(ev.text); }
+    break;
+  case "err": toast(ev.text, true); if (ev.cmd === "send") { const c = S.conv[S.peer]; if (c && c.length && c[c.length-1].pending) { c.pop(); draw(); } } break;
+  case "shutdown": lost(ev.text || "Server shutting down..."); break;
+  case "closed": if (!S.closed) lost("Disconnected from the server."); break;
+  }
+}
+function banner(kind, text){ const b = document.createElement("div"); b.className = "banner " + kind; b.textContent = text; $("banner").replaceChildren(b); }
+function add(peer, m){ (S.conv[peer] = S.conv[peer] || []).push(m); }
+
+function renderList(){
+  const q = $("find").value.trim().toLowerCase();
+  const others = S.users.filter(u => u !== S.me && u.toLowerCase().includes(q));
+  const on = others.filter(u => S.online.has(u)), off = others.filter(u => !S.online.has(u));
+  const frag = document.createDocumentFragment();
+  const sect = (t, arr) => {
+    if (!arr.length) return; const h = document.createElement("div"); h.className = "sect"; h.textContent = t + " (" + arr.length + ")"; frag.appendChild(h);
+    for (const u of arr){
+      const r = document.createElement("button"); r.className = "row" + (u === S.peer ? " act" : ""); r.type = "button";
+      const a = document.createElement("div"); a.className = "av"; avatar(a, u, S.online.has(u));
+      const mid = document.createElement("div"); mid.className = "mid";
+      const nm = document.createElement("div"); nm.className = "nm"; nm.textContent = u;
+      const c = S.conv[u]; const pv = document.createElement("div"); pv.className = "pv";
+      pv.textContent = c && c.length ? (c[c.length-1].from === S.me ? "You: " : "") + c[c.length-1].text : (S.online.has(u) ? "online" : "offline");
+      mid.append(nm, pv); r.append(a, mid);
+      if (S.unread[u]) { const bd = document.createElement("span"); bd.className = "badge"; bd.textContent = S.unread[u]; r.appendChild(bd); }
+      r.onclick = () => openPeer(u); frag.appendChild(r);
+    }
+  };
+  sect("Online", on); sect("Offline", off);
+  $("list").replaceChildren(frag);
+}
+function peerHead(){
+  if (!S.peer) return;
+  $("peername").textContent = S.peer; const p = $("peerav"); p.textContent = ""; avatar(p, S.peer, S.online.has(S.peer));
+  $("peerstat").textContent = S.online.has(S.peer) ? "online - messages are delivered live" : "offline - messages are stored and delivered at next login";
+}
+function openPeer(u){
+  S.peer = u; S.unread[u] = 0; $("app").classList.add("chat"); document.title = "Relay";
+  $("text").disabled = $("send").disabled = $("del").disabled = S.closed; peerHead(); renderList(); draw();
+  api("/api/history", {with:u}).catch(e => toast(e.message, true));
+  if (!S.closed) $("text").focus();
+}
+function draw(){
+  const box = $("msgs"); const c = S.conv[S.peer] || [];
+  if (!c.length){ box.innerHTML = ""; const e = document.createElement("div"); e.className = "empty"; e.textContent = "No messages with " + S.peer + " yet. Say hello!"; box.appendChild(e); return; }
+  const frag = document.createDocumentFragment(); let lastDay = "";
+  for (const m of c){
+    const d = fmtD(m.ts); if (d !== lastDay){ lastDay = d; const x = document.createElement("div"); x.className = "day"; x.textContent = d; frag.appendChild(x); }
+    const b = document.createElement("div"); b.className = "b " + (m.from === S.me ? "me" : "them");
+    const t = document.createElement("span"); t.textContent = m.text; const tm = document.createElement("time"); tm.textContent = fmtT(m.ts);
+    b.append(t, tm); frag.appendChild(b);
+  }
+  box.replaceChildren(frag); box.scrollTop = box.scrollHeight;
+}
+
+$("form").onsubmit = async e => {
+  e.preventDefault(); const text = $("text").value.trim(); if (!text || !S.peer) return;
+  $("text").value = "";
+  add(S.peer, {from:S.me, to:S.peer, ts:Math.floor(Date.now()/1000), text, pending:true}); draw(); renderList();
+  try { await api("/api/send", {to:S.peer, text}); } catch(err){ toast(err.message, true); }
+};
+$("del").onclick = () => { if (S.peer && confirm("Delete all messages with " + S.peer + " from the server? This cannot be undone.")) api("/api/delete", {with:S.peer}).catch(e => toast(e.message, true)); };
+$("find").oninput = renderList;
+$("back").onclick = () => $("app").classList.remove("chat");
+$("logout").onclick = async () => { S.closed = true; try { await api("/api/logout"); } catch(e){} if (S.es) S.es.close(); location.reload(); };
+$("theme").onclick = () => {
+  const cur = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme:light)").matches ? "light" : "dark");
+  const nx = cur === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = nx; try { localStorage.setItem("theme", nx); } catch(e){}
+};
+document.addEventListener("visibilitychange", () => { if (!document.hidden) document.title = "Relay - Live Messaging"; });
+
+/* server console (only when the gateway spawned the server) */
+$("cbtn").onclick = () => {
+  const c = $("console"); const show = c.classList.toggle("hidden") === false;
+  if (show && !S.mon){
+    S.mon = new EventSource("/api/monitor");
+    S.mon.onmessage = e => { const d = document.createElement("div"); d.className = "l"; d.textContent = JSON.parse(e.data); c.appendChild(d); while (c.childNodes.length > 300) c.firstChild.remove(); c.scrollTop = c.scrollHeight; };
+  }
+};
+window.addEventListener("beforeunload", () => { if (S.sid && !S.closed) navigator.sendBeacon("/api/logout", new Blob([JSON.stringify({sid:S.sid})], {type:"application/json"})); });
+boot();
+</script>
+</body>
+</html>
