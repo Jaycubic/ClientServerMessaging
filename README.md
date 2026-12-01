@@ -42,13 +42,32 @@ told "Server shutting down..." and exit cleanly).
 python3 web/gateway.py --spawn          # starts the C server + the web UI
 # http://127.0.0.1:8080        one user per tab
 # http://127.0.0.1:8080/demo   three users side by side + the server console
-# (add --host 0.0.0.0 to allow other machines)
 ```
 
 Each tab chats live through the C server. Under every message you see whether it
 was delivered live or stored in SQLite for an offline user. The System panel shows
 live server stats and every raw protocol line on your connection. The gateway
 needs only Python 3 (no packages) and uses the same TCP protocol as the CLI.
+
+### Using it on the LAN
+
+Our team server is `192.168.8.10`. Start the gateway on all interfaces and pick a
+free port (8080 is taken there):
+
+```bash
+python3 web/gateway.py --spawn --host 0.0.0.0 --http-port 8090
+# http://192.168.8.10:8090        single user
+# http://192.168.8.10:8090/demo   three-user demo
+```
+
+The CLI works over the LAN too: `connect 192.168.8.10 <user>` (server port 5555).
+Run it detached with `setsid nohup python3 web/gateway.py ... > relay.log &` and
+stop it with `pkill -INT -f "[g]ateway.py --spawn"`, which lets the server tell
+connected clients it is shutting down.
+
+**Security:** the gateway has no login. Anyone who can reach the port can sign in as
+any user listed in `users.txt`, so use `--host 0.0.0.0` only on a trusted network.
+Without `--host` it listens on 127.0.0.1 only.
 
 ## Tests
 
