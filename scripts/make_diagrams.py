@@ -30,10 +30,11 @@ KIND = {  # fill, edge, title colour
     "ghost":   ("none", "#cbd5e1", INK2),
 }
 PT = 0.1389          # 1 pt in drawing units (1 unit = 0.1 inch)
+FIG_SCALE = 0.66   # <1 makes all text relatively larger
 
 
 def canvas(w, h, title, subtitle=None):
-    fig = plt.figure(figsize=(w / 10, h / 10))
+    fig = plt.figure(figsize=(w / 10 * FIG_SCALE, h / 10 * FIG_SCALE))
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_xlim(0, w)
     ax.set_ylim(0, h)
@@ -45,7 +46,7 @@ def canvas(w, h, title, subtitle=None):
 
 
 def save(fig, name):
-    fig.savefig(os.path.join(OUT, name), dpi=200, facecolor=PAPER)
+    fig.savefig(os.path.join(OUT, name), dpi=int(200 / FIG_SCALE), facecolor=PAPER)
     plt.close(fig)
     print("wrote", name)
 
@@ -298,7 +299,7 @@ def locks():
     ax.text(116, 34, "CONDITION VARIABLES", fontsize=7.5, fontweight="bold", color=INK2)
     box(ax, 116, 14, 46, 17, None, (), "thread")
     for i, (cv, what) in enumerate([("not_empty", "writer sleeps until a line is queued"),
-                                    ("not_full", "producer waits <= 2 s, then drops slow client"),
+                                    ("not_full", "full: waits 2 s, then drops client"),
                                     ("table_empty", "shutdown waits for the last slot")]):
         ax.text(118, 27.5 - i * 5, cv, fontsize=7.2, fontweight="bold", color="#065f46", family="DejaVu Sans Mono", va="center")
         ax.text(133, 27.5 - i * 5, what, fontsize=6.6, color=INK2, va="center")
