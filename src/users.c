@@ -32,7 +32,7 @@ int users_name_wellformed(const char *name)
 }
 
 //> Load the file.
-int users_load(const char *path)
+int users_load(const char *path)  //checks the users in the user.text and if valid, save them in array
 {
     //> Open for reading.
     FILE *f = fopen(path, "r");
@@ -63,7 +63,7 @@ int users_load(const char *path)
 }
 
 //> Search the list.
-int users_is_valid(const char *name)
+int users_is_valid(const char *name)  //checks if the user exists
 {
     for (int i = 0; i < nusers; i++)
         if (strcmp(names[i], name) == 0)
