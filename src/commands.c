@@ -4,6 +4,7 @@
  * adding a command means writing one handler and one table row, and the
  * table doubles as the list of what the server understands.
  */
+//TAKES A TEXT COMMAND FROM CLIENT READER AND DECIDES WHICH FUNCTION WILL HANDLE IT
 #define _GNU_SOURCE
 #include "commands.h"
 
@@ -57,7 +58,7 @@ static int check_user_arg(session_t *s, const char *user, const char *usage)
 
 /* SEND|<to>|<text> */
 //> SEND: deliver or store a message.
-static int do_send(session_t *s, char *args)
+static int do_send(session_t *s, char *args)  //CHECKS USERS EXITS, MESSEG NOT EMPTY, LOCKS DELIVERY LOCK, SAVES IN OUTBOX THE UNLOCKS
 {
     //> Find the separator between recipient and text.
     char *sep = args ? strchr(args, '|') : NULL;
@@ -178,7 +179,7 @@ static int do_users(session_t *s, char *args)
 
 /* WATCH - opt in to PRESENCE pushes (used by the web gateway). */
 //> WATCH: subscribe to presence notices.
-static int do_watch(session_t *s, char *args)
+static int do_watch(session_t *s, char *args)  //ENABLE ONLINE/OFFLINE ALERTS
 {
     (void)args;
     session_set_watch(s, 1);
@@ -235,7 +236,7 @@ static const struct {
 };
 
 //> Run one command line.
-int cmd_handle(session_t *s, const char *line)
+int cmd_handle(session_t *s, const char *line) //SPLITS USING | AND LOOKS UP THE COMMANDS
 {
     //> Private copy we may cut.
     char buf[MAX_LINE + 1];
