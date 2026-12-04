@@ -1,3 +1,4 @@
+//READS THE USERS IN USERS.TXT AND REMEMBERS WHO IS ALLOWED TO LOGIN
 #include "users.h"
 
 //> isalnum, isspace.
