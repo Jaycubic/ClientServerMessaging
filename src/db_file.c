@@ -35,21 +35,29 @@
 
 #include "log.h"
 
+//> One record in memory: number, message, delivered flag.
 typedef struct {
     unsigned long id;
     db_msg_t      m;
     int           delivered;
 } rec_t;
 
+//> One lock for the whole store.
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+//> Growing array of records.
 static rec_t   *recs;
+//> How many used, and capacity.
 static size_t   nrecs, caprecs;
+//> Number for the next message.
 static unsigned long next_id = 1;
+//> File name, or NULL for memory only.
 static char    *file_path;          /* NULL = memory-only */
+//> File opened for appending.
 static FILE    *logf;               /* append handle on file_path */
 
 /* ---------- escaping ---------- */
 
+//> Make text safe for one line: turn \, newline, CR and TAB into two characters.
 static size_t escape(const char *in, char *out, size_t outsz)
 {
     size_t n = 0;
@@ -66,6 +74,7 @@ static size_t escape(const char *in, char *out, size_t outsz)
     return n;
 }
 
+//> Reverse of escape.
 static void unescape(const char *in, char *out, size_t outsz)
 {
     size_t n = 0;
@@ -87,6 +96,7 @@ static void unescape(const char *in, char *out, size_t outsz)
 
 /* ---------- file helpers ---------- */
 
+//> Write one message record as a TAB-separated line.
 static int write_rec(FILE *f, const rec_t *r)
 {
     char esc[2 * MAX_TEXT + 8];
@@ -95,18 +105,24 @@ static int write_rec(FILE *f, const rec_t *r)
                    r->delivered, r->m.from, r->m.to, esc) < 0 ? -1 : 0;
 }
 
+//> Push data all the way to disk.
 static int sync_file(FILE *f)
 {
+    //> Empty the C library buffer.
     if (fflush(f) != 0)
         return -1;
+    //> Ask the kernel to write to disk.
     return fsync(fileno(f));
 }
 
 /* Rewrite the log from `rs[0..n)` atomically. Returns 0 on success. */
+//> Rewrite the whole file safely.
 static int write_snapshot(const char *path, const rec_t *rs, size_t n)
 {
     char tmp[1024];
+    //> Write into a temporary file first.
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    //> Create it, owner access only.
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0)
         return -1;
@@ -116,19 +132,23 @@ static int write_snapshot(const char *path, const rec_t *rs, size_t n)
         return -1;
     }
     int rc = 0;
+    //> Write every record.
     for (size_t i = 0; i < n && rc == 0; i++)
         rc = write_rec(f, &rs[i]);
     if (rc == 0)
         rc = sync_file(f);
     if (fclose(f) != 0)
         rc = -1;
+    //> rename replaces the old file in one atomic step.
     if (rc == 0 && rename(tmp, path) != 0)
         rc = -1;
     if (rc != 0)
+        //> On failure remove the temporary file.
         unlink(tmp);
     return rc;
 }
 
+//> Append a short record and sync it.
 static int append_line(const char *fmt, unsigned long id)
 {
     if (!logf)
@@ -140,6 +160,7 @@ static int append_line(const char *fmt, unsigned long id)
 
 /* ---------- in-memory array ---------- */
 
+//> Grow the array when needed.
 static int reserve(size_t want)
 {
     if (want <= caprecs)
@@ -155,6 +176,7 @@ static int reserve(size_t want)
     return 0;
 }
 
+//> Release everything.
 static void reset_state(void)
 {
     if (logf)
@@ -170,11 +192,13 @@ static void reset_state(void)
 
 /* Parse one log line (modified in place). Returns 0 if applied/ignored
  * harmlessly, -1 if the line is malformed. */
+//> Apply one line from the file at startup.
 static int replay_line(char *line)
 {
     char *f[7];
     int nf = 0;
     char *p = line;
+    //> Split into TAB-separated fields.
     while (nf < 6) {                     /* first six TAB-separated fields */
         f[nf++] = p;
         char *t = strchr(p, '\t');
@@ -186,6 +210,7 @@ static int replay_line(char *line)
             f[nf++] = p;                 /* the rest = escaped text */
     }
 
+    //> V record: mark that message delivered.
     if (nf >= 2 && strcmp(f[0], "V") == 0) {
         unsigned long id = strtoul(f[1], NULL, 10);
         for (size_t i = 0; i < nrecs; i++)
@@ -193,6 +218,7 @@ static int replay_line(char *line)
                 recs[i].delivered = 1;
         return 0;
     }
+    //> Otherwise it must be a complete M record.
     if (nf != 7 || strcmp(f[0], "M") != 0)
         return -1;
 
@@ -210,6 +236,7 @@ static int replay_line(char *line)
     if (reserve(nrecs + 1) != 0)
         return -1;
 
+    //> Add it to memory.
     rec_t *r = &recs[nrecs++];
     memset(r, 0, sizeof *r);
     r->id = id;
@@ -218,21 +245,26 @@ static int replay_line(char *line)
     snprintf(r->m.from, sizeof r->m.from, "%s", f[4]);
     snprintf(r->m.to, sizeof r->m.to, "%s", f[5]);
     unescape(f[6], r->m.text, sizeof r->m.text);
+    //> Keep numbering ahead of existing ids.
     if (id >= next_id)
         next_id = id + 1;
     return 0;
 }
 
+//> Read the file at startup.
 static int load_file(const char *path)
 {
     FILE *f = fopen(path, "r");
     if (!f)
+        //> A missing file simply means no messages yet.
         return errno == ENOENT ? 0 : -1;
     char *line = NULL;
     size_t cap = 0;
     ssize_t len;
     int bad = 0;
+    //> Read line by line.
     while ((len = getline(&line, &cap, f)) > 0) {
+        //> A last line without newline was cut off by a crash: skip it.
         if (line[len - 1] != '\n') {     /* torn final line from a crash */
             bad++;
             break;
@@ -250,11 +282,13 @@ static int load_file(const char *path)
 
 /* ---------- public API ---------- */
 
+//> Open the store.
 int db_init(const char *path)
 {
     pthread_mutex_lock(&lock);
     reset_state();
     int rc = 0;
+    //> With a file: load, compact, reopen for appending.
     if (path) {
         file_path = strdup(path);
         if (!file_path || load_file(path) != 0 ||
@@ -268,6 +302,7 @@ int db_init(const char *path)
     return rc;
 }
 
+//> Close the store.
 void db_close(void)
 {
     pthread_mutex_lock(&lock);
@@ -277,12 +312,14 @@ void db_close(void)
     pthread_mutex_unlock(&lock);
 }
 
+//> Save one message.
 int db_save(const char *from, const char *to, const char *text, int delivered)
 {
     if (strlen(from) > MAX_USERNAME || strlen(to) > MAX_USERNAME ||
         strlen(text) > MAX_TEXT)
         return -1;
 
+    //> Lock.
     pthread_mutex_lock(&lock);
     int rc = -1;
     if (reserve(nrecs + 1) == 0) {
@@ -296,10 +333,12 @@ int db_save(const char *from, const char *to, const char *text, int delivered)
         snprintf(r->m.text, sizeof r->m.text, "%s", text);
 
         int ok = 0;
+        //> Write and sync to disk first.
         if (logf)
             ok = (write_rec(logf, r) == 0 && sync_file(logf) == 0);
         else
             ok = 1;
+        //> Count it only once it is safely written.
         if (ok) {                        /* acknowledge only once durable */
             nrecs++;
             next_id++;
@@ -310,6 +349,7 @@ int db_save(const char *from, const char *to, const char *text, int delivered)
     return rc;
 }
 
+//> Return waiting messages for a user.
 int db_take_unread(const char *user, db_msg_t **out, int *n)
 {
     *out = NULL;
@@ -322,11 +362,13 @@ int db_take_unread(const char *user, db_msg_t **out, int *n)
     }
     int cnt = 0;
     for (size_t i = 0; i < nrecs; i++) {
+        //> Undelivered and addressed to this user.
         if (!recs[i].delivered && strcmp(recs[i].m.to, user) == 0) {
             res[cnt++] = recs[i].m;
             recs[i].delivered = 1;
             /* If this append fails the worst case is a re-delivery after a
              * restart (at-least-once), never a lost message. */
+            //> Record on disk that it was delivered.
             if (append_line("V\t%lu\n", recs[i].id) != 0)
                 log_event("storage: could not persist delivered flag");
         }
@@ -337,12 +379,14 @@ int db_take_unread(const char *user, db_msg_t **out, int *n)
     return 0;
 }
 
+//> Is this record between a and b, either direction?
 static int between(const rec_t *r, const char *a, const char *b)
 {
     return (!strcmp(r->m.from, a) && !strcmp(r->m.to, b)) ||
            (!strcmp(r->m.from, b) && !strcmp(r->m.to, a));
 }
 
+//> Return the conversation.
 int db_history(const char *a, const char *b, db_msg_t **out, int *n)
 {
     *out = NULL;
@@ -363,6 +407,7 @@ int db_history(const char *a, const char *b, db_msg_t **out, int *n)
     return 0;
 }
 
+//> Delete the conversation.
 int db_delete(const char *a, const char *b)
 {
     pthread_mutex_lock(&lock);
@@ -376,6 +421,7 @@ int db_delete(const char *a, const char *b)
     }
 
     /* Build the surviving set, persist it atomically, then swap it in. */
+    //> Build the list of records to keep.
     rec_t *keep = malloc((nrecs - removed ? nrecs - removed : 1) * sizeof *keep);
     if (!keep) {
         pthread_mutex_unlock(&lock);
@@ -388,6 +434,7 @@ int db_delete(const char *a, const char *b)
 
     int rc = 0;
     if (file_path) {
+        //> Rewrite the file atomically.
         rc = write_snapshot(file_path, keep, k);
         if (rc == 0) {                   /* reopen the append handle on the new file */
             fclose(logf);
@@ -401,6 +448,7 @@ int db_delete(const char *a, const char *b)
         pthread_mutex_unlock(&lock);
         return -1;
     }
+    //> Replace memory with the kept records.
     memcpy(recs, keep, k * sizeof *keep);
     nrecs = k;
     free(keep);
@@ -408,6 +456,7 @@ int db_delete(const char *a, const char *b)
     return (int)removed;
 }
 
+//> Free a result list.
 void db_free(db_msg_t *msgs)
 {
     free(msgs);

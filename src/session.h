@@ -25,35 +25,56 @@
  * Lock order (always acquire in this order):
  *     delivery lock  ->  table lock  ->  per-session outbox lock
  */
+//> Include guard start.
 #ifndef SESSION_H
 #define SESSION_H
 
+//> Thread types: mutex, condition variable, thread.
 #include <pthread.h>
 #include <stddef.h>
 #include "protocol.h"
 
+//> Maximum lines waiting for one client.
 #define OUTBOX_CAP      256    /* queued lines per connection             */
+//> How long a sender waits when that queue is full (milliseconds).
 #define OUTBOX_WAIT_MS  2000   /* producer patience when an outbox is full */
 
+//> Life of a slot: free, connected, logged in, closing.
 typedef enum { SLOT_FREE = 0, SLOT_CONNECTED, SLOT_LOGGED_IN, SLOT_CLOSING } slot_state_t;
 
+//> The outbox: a bounded queue of lines waiting to be sent.
 typedef struct {
+    //> Ring buffer of copied lines.
     char           *line[OUTBOX_CAP];  /* ring buffer of malloc'd lines   */
+    //> head = oldest line, len = number of lines.
     int             head, len;
+    //> Set when closing: send what is left, accept nothing new.
     int             closing;           /* no more input; drain then stop  */
+    //> Set when the connection failed: throw everything away.
     int             dead;              /* write failed: drop everything   */
+    //> Protects this queue.
     pthread_mutex_t lock;
+    //> The writer sleeps on this until there is work.
     pthread_cond_t  not_empty;         /* signalled to the writer         */
+    //> Senders sleep on this while the queue is full.
     pthread_cond_t  not_full;          /* signalled to waiting producers  */
 } outbox_t;
 
+//> Everything the server knows about one connection.
 typedef struct session {
+    //> Current life stage.
     slot_state_t    state;
+    //> The client's socket.
     int             fd;
+    //> Wants presence notices.
     int             watch;             /* receives PRESENCE pushes        */
+    //> User name after login.
     char            name[MAX_USERNAME + 1];
+    //> Readable "ip:port".
     char            addr[64];
+    //> The writer thread.
     pthread_t       writer;
+    //> Its outbox.
     outbox_t        out;
 } session_t;
 

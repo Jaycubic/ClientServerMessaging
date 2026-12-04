@@ -8,6 +8,7 @@
 
 #include <stddef.h>
 
+//> A snapshot of all counters.
 typedef struct {
     long uptime;          /* seconds since stats_init()                    */
     long connections;     /* TCP connections accepted                      */
@@ -19,10 +20,15 @@ typedef struct {
     long peak_online;     /* most users logged in at the same time         */
 } stats_t;
 
+//> Reset.
 void stats_init(void);
+//> A connection was accepted.
 void stats_connection(void);
+//> A user logged in.
 void stats_login(int online_now);
+//> A message was accepted.
 void stats_message(int delivered_live);
+//> A slow client was dropped.
 void stats_slow_consumer(void);
 void stats_snapshot(stats_t *out);
 
