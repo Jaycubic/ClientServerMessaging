@@ -1,5 +1,8 @@
+//Server Threads:
 //Reader Thread (listens to what the user types and executes commands)
 //Writer Thread (takes outgoing messages from a personal queue called an outbox and sends them over the network
+//Client Threads: one watches your keyboard so you can type, and the other watches the network so incoming messages pop up on your screen immediately
+
 ////READS THE USERS IN USERS.TXT AND REMEMBERS WHO IS ALLOWED TO LOGIN
 #include "users.h"
 
