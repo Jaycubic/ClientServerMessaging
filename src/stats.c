@@ -1,4 +1,5 @@
 /* stats.c - see stats.h. */
+//COUNT TOTAL CONNECTIONS, LOGINS, MESSEGES, PEAK ONLINE USERS
 #include "stats.h"
 
 //> Atomic types: safe updates without a mutex.
@@ -38,7 +39,7 @@ void stats_login(int online_now)
     long seen = atomic_load(&peak_online);
     while (online_now > seen &&
            //> Compare-and-swap: store the new peak only if nobody changed it meanwhile, else retry.
-           !atomic_compare_exchange_weak(&peak_online, &seen, (long)online_now))
+           !atomic_compare_exchange_weak(&peak_online, &seen, (long)online_now)) //TRACK THE NUMBER OF USERS ONLINE AT ONCE AND UPDATE THE OLD RECORD
         ;
 }
 
