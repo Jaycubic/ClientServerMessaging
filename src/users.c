@@ -1,4 +1,6 @@
-//READS THE USERS IN USERS.TXT AND REMEMBERS WHO IS ALLOWED TO LOGIN
+//Reader Thread (listens to what the user types and executes commands)
+//Writer Thread (takes outgoing messages from a personal queue called an outbox and sends them over the network
+////READS THE USERS IN USERS.TXT AND REMEMBERS WHO IS ALLOWED TO LOGIN
 #include "users.h"
 
 //> isalnum, isspace.
